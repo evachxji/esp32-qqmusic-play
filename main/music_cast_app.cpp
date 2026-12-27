@@ -1,0 +1,320 @@
+#include "music_cast_app.hpp"
+#include "music_cast_ctrl.hpp"
+#include "music_cast_util.hpp"
+#include "music_cast_icons.h"
+#include "power.hpp"
+
+#include <cstdio>
+#include <cstring>
+
+extern "C" { LV_FONT_DECLARE(lv_font_qq_cjk_16); }
+
+#include "bsp/esp-bsp.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
+
+namespace {
+constexpr uint32_t BG = 0x141c28, BLUE = 0x2563eb, GREEN = 0x16a34a, ACCENT = 0xd84343, MUTED = 0x9fb0c7;
+constexpr uint32_t BTN_BG = 0x263449, PURPLE = 0x7c3aed;
+
+/* Match app_ui::box pattern: clear brookesia theme styles first so positions & colors are exact. */
+lv_obj_t *make_box(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color, int radius, bool clickable)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    lv_obj_set_style_opa(o, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(o, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+    if (clickable) {
+        lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(o, lv_color_hex(0x3b82f6), LV_STATE_PRESSED);
+    }
+    return o;
+}
+
+lv_obj_t *make_label(lv_obj_t *parent, const char *text, int x, int y, int w, const lv_font_t *font, uint32_t color, bool center = true)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_obj_set_pos(l, x, y);
+    if (w > 0) lv_obj_set_width(l, w);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(l, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(l, 0, 0);
+    if (center) lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(l, text);
+    lv_obj_remove_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    return l;
+}
+
+lv_obj_t *make_btn(lv_obj_t *parent, int x, int y, int w, int h, const char *title, const lv_font_t *font, uint32_t color, lv_event_cb_t cb, void *ctx, lv_obj_t **lbl_out = nullptr)
+{
+    lv_obj_t *b = make_box(parent, x, y, w, h, color, 10, true);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ctx);
+    if (title) {
+        lv_obj_t *l = make_label(b, title, 0, 0, 0, font, 0xffffff);
+        lv_obj_center(l);
+        if (lbl_out) *lbl_out = l;
+    }
+    return b;
+}
+} // namespace
+
+namespace esp_brookesia::apps {
+
+MusicCastApp *MusicCastApp::instance_ = nullptr;
+MusicCastApp *MusicCastApp::requestInstance()
+{
+    if (!instance_) instance_ = new MusicCastApp();
+    return instance_;
+}
+MusicCastApp::MusicCastApp() : App("QQ Fav", &music_cast_icons::app_icon, true, false, false) {}
+MusicCastApp::~MusicCastApp() { instance_ = nullptr; }
+
+bool MusicCastApp::run()
+{
+    ESP_LOGI("qq_ui", "run() enter");
+    root_ = make_box(lv_screen_active(), 0, 0, BSP_LCD_H_RES, BSP_LCD_V_RES, BG, 0, false);
+
+    // Top single status slot: temporary volume bar OR toast text (never both, never persistent Vol text)
+    vol_bar_ = lv_bar_create(root_);
+    lv_obj_set_size(vol_bar_, 160, 12);
+    lv_obj_set_pos(vol_bar_, 40, 14);
+    lv_obj_set_style_radius(vol_bar_, 6, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(vol_bar_, lv_color_hex(0x334155), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(vol_bar_, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(vol_bar_, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(vol_bar_, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(vol_bar_, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(vol_bar_, lv_color_hex(0x22c55e), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(vol_bar_, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_bar_set_range(vol_bar_, 0, 100);
+    lv_bar_set_value(vol_bar_, 0, LV_ANIM_OFF);
+    lv_obj_add_flag(vol_bar_, LV_OBJ_FLAG_HIDDEN);
+
+    status_label_ = make_label(root_, "", 40, 11, 160, &lv_font_qq_cjk_16, 0xffffff);
+    lv_label_set_long_mode(status_label_, LV_LABEL_LONG_DOT);
+
+    // Song title starts right below volume row (no status row above it when playing)
+    title_label_ = make_label(root_, "", 12, 44, 216, &lv_font_qq_cjk_16, 0xffffff);
+    lv_label_set_long_mode(title_label_, LV_LABEL_LONG_WRAP);
+
+    artist_label_ = make_label(root_, "", 12, 66, 216, &lv_font_qq_cjk_16, MUTED);
+    lv_label_set_long_mode(artist_label_, LV_LABEL_LONG_DOT);
+
+    time_label_ = make_label(root_, "--:-- / --:--", 10, 88, 220, &lv_font_montserrat_16, MUTED);
+
+    // 2x2 button grid: top-left Play/Pause, top-right Next, bottom-left Mode icon, bottom-right Exit
+    make_btn(root_, 12, 132, 102, 46, "暂停", &lv_font_qq_cjk_16, BLUE, on_toggle, nullptr, &pause_lbl_);
+    make_btn(root_, 126, 132, 102, 46, "下一首", &lv_font_qq_cjk_16, GREEN, on_next, nullptr);
+    lv_obj_t *mode_btn = make_btn(root_, 12, 184, 102, 46, nullptr, &lv_font_montserrat_16, PURPLE, on_mode, this);
+    mode_img_ = lv_image_create(mode_btn);
+    lv_image_set_src(mode_img_, &music_cast_icons::loop);
+    lv_obj_center(mode_img_);
+    make_btn(root_, 126, 184, 102, 46, "退出", &lv_font_qq_cjk_16, ACCENT, on_exit, this);
+
+    gpio_config_t kcfg = {};
+    kcfg.pin_bit_mask = (1ULL << GPIO_NUM_0) | (1ULL << GPIO_NUM_4);
+    kcfg.mode = GPIO_MODE_INPUT;
+    kcfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    gpio_config(&kcfg);
+
+    music_cast::start();
+    set_music_cast_pwr_intercept(true);
+    timer_ = lv_timer_create(poll, 100, this);
+    if (!timer_) { ESP_LOGE("qq_ui", "timer alloc failed"); close(); return false; }
+    ESP_LOGI("qq_ui", "run() OK");
+    return true;
+}
+
+void MusicCastApp::poll(lv_timer_t *t)
+{
+    auto *self = static_cast<MusicCastApp *>(lv_timer_get_user_data(t));
+    if (!self || !self->title_label_) return;
+    auto s = music_cast::snapshot();
+
+    // Status shown in title slot only while loading or on error; removed when playing
+    bool playing_like = (s.state == music_cast::State::kPlaying || s.state == music_cast::State::kPaused);
+    char status[64] = "";
+    uint32_t title_color = 0xffffff;
+    if (!playing_like) {
+        switch (s.state) {
+        case music_cast::State::kIdle: std::snprintf(status, sizeof(status), "Stopped"); break;
+        case music_cast::State::kConnecting: std::snprintf(status, sizeof(status), "Waiting WiFi..."); break;
+        case music_cast::State::kLoading: std::snprintf(status, sizeof(status), "Loading..."); break;
+        case music_cast::State::kPushing: std::snprintf(status, sizeof(status), "Pushing..."); break;
+        case music_cast::State::kError:
+            title_color = ACCENT;
+            if (s.error_code == 2) std::snprintf(status, sizeof(status), "Cookie expired?");
+            else if (s.error_code == 3) std::snprintf(status, sizeof(status), "Speaker offline");
+            else std::snprintf(status, sizeof(status), "WiFi failed");
+            break;
+        default: break;
+        }
+    }
+
+    char song_title[160], artist_text[160], time_text[40];
+    music_cast::get_now_meta(song_title, sizeof(song_title), artist_text, sizeof(artist_text));
+    const char *t_str = status[0] ? status : song_title;
+
+    if (self->title_label_ && strcmp(lv_label_get_text(self->title_label_), t_str) != 0) {
+        lv_label_set_text(self->title_label_, t_str);
+        lv_obj_set_style_text_color(self->title_label_, lv_color_hex(title_color), 0);
+    }
+
+    if (self->artist_label_) {
+        if (playing_like && strcmp(lv_label_get_text(self->artist_label_), artist_text) != 0) {
+            lv_label_set_text(self->artist_label_, artist_text);
+        } else if (!playing_like && lv_label_get_text(self->artist_label_)[0] != '\0') {
+            lv_label_set_text(self->artist_label_, "");
+        }
+    }
+
+    if (s.track_count > 0) {
+        std::string p = music_cast::format_mmss(s.pos_sec);
+        std::string d = music_cast::format_mmss(s.dur_sec);
+        std::snprintf(time_text, sizeof(time_text), "%s / %s", p.c_str(), d.c_str());
+    } else {
+        std::snprintf(time_text, sizeof(time_text), "--:-- / --:--");
+    }
+    if (self->time_label_ && strcmp(lv_label_get_text(self->time_label_), time_text) != 0) {
+        lv_label_set_text(self->time_label_, time_text);
+    }
+
+    // Compact layout: place artist right below actual title bottom, time right below artist bottom (no empty lines)
+    lv_obj_update_layout(self->title_label_);
+    int y_title = lv_obj_get_y(self->title_label_);
+    int h_title = lv_obj_get_height(self->title_label_);
+    if (self->artist_label_) {
+        int new_ay = y_title + (h_title > 0 ? h_title : 20) + 2;
+        if (lv_obj_get_y(self->artist_label_) != new_ay) lv_obj_set_y(self->artist_label_, new_ay);
+        lv_obj_update_layout(self->artist_label_);
+        int new_ty = lv_obj_get_y(self->artist_label_) + lv_obj_get_height(self->artist_label_) + 2;
+        if (self->time_label_ && lv_obj_get_y(self->time_label_) != new_ty) {
+            lv_obj_set_y(self->time_label_, new_ty);
+        }
+    }
+
+    const char *pl = s.state == music_cast::State::kPaused ? "继续" : "暂停";
+    if (self->pause_lbl_ && strcmp(lv_label_get_text(self->pause_lbl_), pl) != 0) {
+        lv_label_set_text(self->pause_lbl_, pl);
+        lv_obj_center(self->pause_lbl_);
+    }
+
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (!self->mode_inited_) {
+        self->mode_inited_ = true;
+        self->last_random_mode_ = s.random_mode;
+    } else if (s.random_mode != self->last_random_mode_) {
+        self->last_random_mode_ = s.random_mode;
+        self->top_status_ = TopStatus::kMode;
+        self->toast_random_ = s.random_mode;
+        self->top_status_until_ms_ = now_ms + 2000;
+    }
+    const lv_image_dsc_t *want_icon = s.random_mode ? &music_cast_icons::shuffle : &music_cast_icons::loop;
+    if (self->mode_img_ && lv_image_get_src(self->mode_img_) != want_icon) {
+        lv_image_set_src(self->mode_img_, want_icon);
+        lv_obj_center(self->mode_img_);
+    }
+
+    if (consume_music_pwr_short_press()) {
+        bool will_pause = (s.state != music_cast::State::kPaused);
+        music_cast::toggle_pause();
+        self->top_status_ = TopStatus::kPause;
+        self->toast_pause_ = will_pause;
+        self->top_status_until_ms_ = now_ms + 2000;
+    }
+    bool boot_down = (gpio_get_level(GPIO_NUM_0) == 0);
+    bool plus_down = (gpio_get_level(GPIO_NUM_4) == 0);
+    if (now_ms - self->last_vol_key_ms_ >= 250) {
+        if (plus_down && !self->last_plus_down_) {
+            music_cast::change_volume(5);
+            self->last_vol_key_ms_ = now_ms;
+            self->top_status_ = TopStatus::kVol;
+            self->top_status_until_ms_ = now_ms + 2000;
+        } else if (boot_down && !self->last_boot_down_) {
+            music_cast::change_volume(-5);
+            self->last_vol_key_ms_ = now_ms;
+            self->top_status_ = TopStatus::kVol;
+            self->top_status_until_ms_ = now_ms + 2000;
+        }
+    }
+    self->last_boot_down_ = boot_down;
+    self->last_plus_down_ = plus_down;
+
+    bool slot_active = (self->top_status_ != TopStatus::kNone) && (now_ms < self->top_status_until_ms_);
+    bool show_bar = slot_active && (self->top_status_ == TopStatus::kVol);
+    if (self->vol_bar_) {
+        if (show_bar) {
+            lv_bar_set_value(self->vol_bar_, s.volume >= 0 ? s.volume : 0, LV_ANIM_OFF);
+            lv_obj_remove_flag(self->vol_bar_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(self->vol_bar_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (self->status_label_) {
+        const char *txt = "";
+        if (slot_active && self->top_status_ == TopStatus::kMode) txt = self->toast_random_ ? "随机播放" : "循环播放";
+        else if (slot_active && self->top_status_ == TopStatus::kPause) txt = self->toast_pause_ ? "暂停" : "播放";
+        if (strcmp(lv_label_get_text(self->status_label_), txt) != 0) {
+            lv_label_set_text(self->status_label_, txt);
+            lv_obj_align(self->status_label_, LV_ALIGN_TOP_MID, 0, 11);
+        }
+    }
+}
+
+void MusicCastApp::on_toggle(lv_event_t *) { music_cast::toggle_pause(); }
+void MusicCastApp::on_next(lv_event_t *) { music_cast::next_track(); }
+
+void MusicCastApp::on_exit(lv_event_t *e)
+{
+    auto *self = static_cast<MusicCastApp *>(lv_event_get_user_data(e));
+    music_cast::stop_playback();
+    if (self) self->notifyCoreClosed();
+}
+
+void MusicCastApp::on_mode(lv_event_t *) { music_cast::toggle_play_mode(); }
+
+bool MusicCastApp::back()
+{
+    set_music_cast_pwr_intercept(false);
+    music_cast::stop();
+    return true;
+}
+
+bool MusicCastApp::pause()
+{
+    set_music_cast_pwr_intercept(false);
+    if (timer_) lv_timer_pause(timer_);
+    return true;
+}
+
+bool MusicCastApp::resume()
+{
+    set_music_cast_pwr_intercept(true);
+    if (timer_) { lv_timer_resume(timer_); lv_timer_reset(timer_); }
+    return true;
+}
+
+bool MusicCastApp::close()
+{
+    ESP_LOGI("qq_ui", "close() called");
+    set_music_cast_pwr_intercept(false);
+    music_cast::stop_playback();
+    if (timer_) { lv_timer_delete(timer_); timer_ = nullptr; }
+    if (root_) { lv_obj_delete(root_); root_ = nullptr; }
+    title_label_ = artist_label_ = time_label_ = status_label_ = vol_bar_ = nullptr;
+    pause_btn_ = pause_lbl_ = nullptr;
+    mode_img_ = nullptr;
+    mode_inited_ = false;
+    last_random_mode_ = false;
+    top_status_ = TopStatus::kNone;
+    top_status_until_ms_ = 0;
+    return true;
+}
+
+} // namespace esp_brookesia::apps

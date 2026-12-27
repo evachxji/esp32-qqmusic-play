@@ -1,0 +1,34 @@
+# ESP-IDF build outputs
+/build/
+/managed_components/
+sdkconfig.old
+
+# Secrets / credentials - never commit (matched at any directory depth)
+qq_music_cookie.h
+cookie_cloud_config.h
+cookie_cloud_config.json
+cookie.txt
+*.cookie
+secret*.h
+secrets*.json
+
+# Local backups & original firmware dumps (kept locally for recovery only)
+/backup/
+*.bin.bak
+
+# Logs
+*.log
+
+# Python & PyInstaller artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tools/pyinstaller_build/
+tools/icon_build/
+tools/*.exe
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
