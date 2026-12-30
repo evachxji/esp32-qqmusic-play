@@ -9,17 +9,18 @@
 - **QQ Fav 桌面应用**：定制桌面图标，位于桌面第一页第 2 个位置；桌面按 `BOOT` 键一键进入（桌面息屏时按 `BOOT` 先亮屏并进入）。
 - **三歌源切换（收藏 / 刷歌 / 30首）**：右下角歌源按钮循环切换三种歌源并立即推送给音箱播放；收藏与刷歌边播边补（`InsertTracks`，刷歌按 `GetRadarSong` 分页并按 `mid` 去重），每日30首一次性推满 30 首（`dirid=202`，PSRAM 缓冲逐首解析防大 JSON 截断）。
 - **右上角退出**：退出按钮位于右上角（宽 102 与现有按钮一致），整个右上角四分之一屏幕（120×120 象限）点击均可退出并停止音箱播放。
-- **随机 / 循环模式记忆**：模式在应用退出重进后保持；随机模式下首曲即从全部收藏中随机抽取，切歌与自动连播由开发板本地随机调度（音箱 UPnP 原生不支持 `RANDOM`）。
+- **随机 / 循环与播放来源记忆**：播放顺序（随机/循环）与右下角来源（收藏/刷歌/30首）均持久化到本机 NVS，退出重进、断电重启后都保持；随机模式下首曲从歌单随机抽取，切歌与自动连播由开发板本地随机调度（音箱 UPnP 原生不支持 `RANDOM`）。
 - **音量与播放控制**：`+` 键音量加、`BOOT` 键音量减、`PWR` 短按播放/暂停；顶部单一状态槽互斥显示音量进度条 / 模式提示 / 播放暂停提示（2 秒自动隐藏，不叠加）。
 - **退出即停音箱播放**：点击「退出」同时停止开发板任务并向音箱发送 `Pause` + `Stop`。
-- **120 秒自动省电与唤醒保护**：保留桌面电源策略（黑屏关 WiFi，音箱照常播放）；WiFi 恢复后只做状态只读对齐，不打断音箱当前歌曲。
-- **Cookie 云端同步**：开发板每次进入应用通过 HTTPS（`esp_crt_bundle_attach` 证书包校验）从腾讯云 CloudBase HTTP 云函数拉取最新 Cookie，失败时回退到内置兜底 Cookie。
+- **10 秒自动省电与唤醒保护**：10 秒无操作黑屏关 WiFi（扫码期间不息屏）；唤醒后中间三行显示 loading 转圈动画，只做状态只读对齐，直到 WiFi 恢复且音箱响应后恢复；期间除退出外所有屏幕按钮与音量加减操作一律丢弃。
+- **本机扫码登录获取 Cookie**：不再从云端或内置配置拉取 Cookie；本机 NVS 无 Cookie 或 Cookie 失效时，开发板屏幕直接显示 QQ 登录二维码，手机 QQ 扫码确认后由开发板换取并验证 Cookie，保存到本机 NVS（不上传云端）。
 - **PC 扫码自动上传 Cookie 工具**：基于 `pywebview`（WebView2）扫码登录 QQ 音乐，自动抓取 HttpOnly Cookie、验证取链并上传到云端。
 
 ## 目录结构
 
-- `main/music_cast_*`：QQ Fav 界面、QPlay 控制、QQ 音乐接口、云端 Cookie 拉取。
-- `main/qq_music_cookie.h`、`main/cookie_cloud_config.h`：**本地敏感配置（已被 `.gitignore` 忽略）**，参考同目录 `.example.h` 模板创建。
+- `main/music_cast_*`：QQ Fav 界面、QPlay 控制、QQ 音乐接口与本机 Cookie 优先级控制。
+- `main/qq_qr_*`：板端 QQ 扫码登录（取码、长连接轮询、官方授权换票、Cookie 存 NVS）及纯解析逻辑。
+- `main/qq_music_cookie.h`、`main/cookie_cloud_config.h`：**仅旧 PC Cookie 工具/云函数使用**（已被 `.gitignore` 忽略），固件已不再引用。
 - `cloud/qq_cookie_store/`：腾讯云 CloudBase HTTP 云函数（Node.js，通过环境变量校验上传/读取 Token）。
 - `scripts/deploy_cookie_cloud.py`：部署云函数并自动生成 `cookie_cloud_config.json` 与 `main/cookie_cloud_config.h`。
 - `scripts/qq_cookie_assistant.py`：WebView2 扫码登录与自动上传工具源码。
@@ -27,15 +28,9 @@
 - `scripts/flash_qqmusic_app.py`：只刷 `0x20000`（`factory`）并做 `verify_flash` + `watchdog_reset` 的安全刷写脚本。
 - `tests/`：主机端回归测试（电源策略、状态流、QPlay 辅助函数、源码安全断言）。
 
-## 编译前准备（本地配置文件）
+## 编译前准备
 
-1. 复制模板并填入真实配置（**切勿提交真实 Cookie 或 Token**）：
-   ```powershell
-   Copy-Item main/qq_music_cookie.example.h main/qq_music_cookie.h
-   ```
-2. 配置云端 Cookie 接口（二选一）：
-   - 已有部署好的 CloudBase 环境：复制 `main/cookie_cloud_config.example.h` 为 `main/cookie_cloud_config.h` 并填入 URL 和读取 Token。
-   - 首次部署云端：参考腾讯云凭据配置 `tccli` 后运行 `python scripts/deploy_cookie_cloud.py`（会自动生成头文件和 `scripts/cookie_cloud_config.json`）。云函数通过环境变量配置 `COOKIE_UPLOAD_TOKEN` 与 `COOKIE_READ_TOKEN`。
+固件编译**无需任何 Cookie 或云端 Token 头文件**：开发板首次进入 QQ Fav 时直接在屏幕上弹二维码扫码登录，Cookie 保存在本机 NVS（命名空间 `qq_fav`）。旧的 `scripts/` 下 PC 扫码/云函数脚本仅作归档保留，不再参与固件逻辑。
 
 ## 构建、测试与刷写
 

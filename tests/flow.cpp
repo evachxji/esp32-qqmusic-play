@@ -81,6 +81,10 @@ int esp_sleep_enable_ext0_wakeup(int pin, int lvl){ if (pin==5 && lvl==0) deep_s
 void esp_deep_sleep_start(){ deep_sleep_calls++; }
 void settings_service_poll(bool){}
 #include "usb_msc_ctrl.hpp"
+#include "music_cast_ctrl.hpp"
+namespace music_cast {
+Snapshot snapshot() { return {}; }
+}
 namespace usb_msc {
 State state() { return State::kIdle; }
 int error_code() { return 0; }

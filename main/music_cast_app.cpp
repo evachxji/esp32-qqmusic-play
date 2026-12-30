@@ -13,6 +13,7 @@ extern "C" { LV_FONT_DECLARE(lv_font_qq_cjk_16); }
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 
 namespace {
 constexpr uint32_t BG = 0x141c28, BLUE = 0x2563eb, GREEN = 0x16a34a, ACCENT = 0xd84343, MUTED = 0x9fb0c7;
@@ -126,6 +127,35 @@ bool MusicCastApp::run()
     lv_obj_set_style_bg_opa(exit_hit, LV_OPA_10, LV_STATE_PRESSED);
     lv_obj_add_event_cb(exit_hit, on_exit, LV_EVENT_CLICKED, this);
 
+    // Full-screen QQ QR login overlay (shown only while controller is in kQrLogin state).
+    qr_panel_ = make_box(root_, 0, 0, BSP_LCD_H_RES, BSP_LCD_V_RES, BG, 0, true);
+    qr_hint_label_ = make_label(qr_panel_, "正在获取二维码", 4, 5, 168, &lv_font_qq_cjk_16, 0xffffff);
+    lv_obj_set_style_text_align(qr_hint_label_, LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_long_mode(qr_hint_label_, LV_LABEL_LONG_DOT);
+    make_btn(qr_panel_, 176, 2, 60, 24, "退出", &lv_font_qq_cjk_16, ACCENT, on_exit, this);
+    constexpr int QR_CANVAS_PX = 210;
+    qr_canvas_ = lv_canvas_create(qr_panel_);
+    lv_obj_set_pos(qr_canvas_, 15, 28);
+    qr_buf_ = static_cast<uint16_t *>(heap_caps_calloc(QR_CANVAS_PX * QR_CANVAS_PX, sizeof(uint16_t), MALLOC_CAP_SPIRAM));
+    if (!qr_buf_) qr_buf_ = static_cast<uint16_t *>(heap_caps_calloc(QR_CANVAS_PX * QR_CANVAS_PX, sizeof(uint16_t), MALLOC_CAP_8BIT));
+    if (qr_buf_) {
+        for (int i = 0; i < QR_CANVAS_PX * QR_CANVAS_PX; ++i) qr_buf_[i] = 0xFFFF;
+        lv_canvas_set_buffer(qr_canvas_, qr_buf_, QR_CANVAS_PX, QR_CANVAS_PX, LV_COLOR_FORMAT_RGB565);
+    }
+    lv_obj_add_flag(qr_panel_, LV_OBJ_FLAG_HIDDEN);
+
+    // Spinner shown in place of the 3 middle rows while waking from standby until WiFi+speaker reconnect.
+    spinner_ = lv_spinner_create(root_);
+    lv_obj_set_size(spinner_, 64, 64);
+    lv_obj_set_pos(spinner_, 88, 48);
+    lv_obj_set_style_bg_opa(spinner_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_arc_width(spinner_, 6, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(spinner_, lv_color_hex(0x334155), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(spinner_, 6, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(spinner_, lv_color_hex(0x3b82f6), LV_PART_INDICATOR);
+    lv_obj_add_flag(spinner_, LV_OBJ_FLAG_HIDDEN);
+    last_loading_view_ = false;
+
     gpio_config_t kcfg = {};
     kcfg.pin_bit_mask = (1ULL << GPIO_NUM_0) | (1ULL << GPIO_NUM_4);
     kcfg.mode = GPIO_MODE_INPUT;
@@ -145,6 +175,56 @@ void MusicCastApp::poll(lv_timer_t *t)
     auto *self = static_cast<MusicCastApp *>(lv_timer_get_user_data(t));
     if (!self || !self->title_label_) return;
     auto s = music_cast::snapshot();
+
+    // QR login overlay takes over the whole screen; block player key/touch commands underneath.
+    bool qr_mode = (s.state == music_cast::State::kQrLogin);
+    if (qr_mode && self->qr_panel_) {
+        (void)consume_music_pwr_short_press();
+        if (lv_obj_has_flag(self->qr_panel_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_remove_flag(self->qr_panel_, LV_OBJ_FLAG_HIDDEN);
+        }
+        constexpr int N = 210;
+        if (self->qr_buf_ && s.qr_stage == 1 && self->shown_qr_seq_ != -2) {
+            for (int i = 0; i < N * N; ++i) self->qr_buf_[i] = 0xFFFF;
+            lv_obj_invalidate(self->qr_canvas_);
+            self->shown_qr_seq_ = -2;
+        }
+        if (self->qr_buf_ && s.qr_n > 0 && s.qr_n <= 53 && s.qr_seq != self->shown_qr_seq_) {
+            uint8_t grid[53 * 53];
+            if (music_cast::copy_qr_grid(grid, sizeof(grid))) {
+                for (int i = 0; i < N * N; ++i) self->qr_buf_[i] = 0xFFFF;
+                int n = s.qr_n;
+                int scale = N / n;
+                int pad = (N - n * scale) / 2;
+                for (int r = 0; r < n; ++r) {
+                    for (int c = 0; c < n; ++c) {
+                        if (!grid[r * n + c]) continue;
+                        int x0 = pad + c * scale, y0 = pad + r * scale;
+                        for (int dy = 0; dy < scale; ++dy) {
+                            uint16_t *row = &self->qr_buf_[(y0 + dy) * N];
+                            for (int dx = 0; dx < scale; ++dx) row[x0 + dx] = 0x0000;
+                        }
+                    }
+                }
+                lv_obj_invalidate(self->qr_canvas_);
+                self->shown_qr_seq_ = s.qr_seq;
+            }
+        }
+        if (self->qr_hint_label_) {
+            const char *hint = "正在获取二维码";
+            if (s.qr_stage == 2) hint = "请用手机QQ扫码";
+            else if (s.qr_stage == 3) hint = "请在手机上确认登录";
+            else if (s.qr_stage == 4) hint = "正在登录中";
+            if (strcmp(lv_label_get_text(self->qr_hint_label_), hint) != 0) {
+                lv_label_set_text(self->qr_hint_label_, hint);
+            }
+        }
+        return;
+    }
+    if (self->qr_panel_ && !lv_obj_has_flag(self->qr_panel_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(self->qr_panel_, LV_OBJ_FLAG_HIDDEN);
+        self->shown_qr_seq_ = -1;
+    }
 
     // Status shown in title slot only while loading or on error; removed when playing
     bool playing_like = (s.state == music_cast::State::kPlaying || s.state == music_cast::State::kPaused);
@@ -192,6 +272,27 @@ void MusicCastApp::poll(lv_timer_t *t)
     }
     if (self->time_label_ && strcmp(lv_label_get_text(self->time_label_), time_text) != 0) {
         lv_label_set_text(self->time_label_, time_text);
+    }
+
+    bool loading_view = s.resyncing;
+    if (loading_view != self->last_loading_view_) {
+        self->last_loading_view_ = loading_view;
+        if (self->title_label_) {
+            if (loading_view) lv_obj_add_flag(self->title_label_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_remove_flag(self->title_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (self->artist_label_) {
+            if (loading_view) lv_obj_add_flag(self->artist_label_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_remove_flag(self->artist_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (self->time_label_) {
+            if (loading_view) lv_obj_add_flag(self->time_label_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_remove_flag(self->time_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (self->spinner_) {
+            if (loading_view) lv_obj_remove_flag(self->spinner_, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(self->spinner_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     // Compact layout: place artist right below actual title bottom, time right below artist bottom (no empty lines)
@@ -243,7 +344,7 @@ void MusicCastApp::poll(lv_timer_t *t)
         lv_obj_center(self->mode_img_);
     }
 
-    if (consume_music_pwr_short_press()) {
+    if (consume_music_pwr_short_press() && !s.resyncing) {
         bool will_pause = (s.state != music_cast::State::kPaused);
         music_cast::toggle_pause();
         self->top_status_ = TopStatus::kPause;
@@ -252,7 +353,7 @@ void MusicCastApp::poll(lv_timer_t *t)
     }
     bool boot_down = (gpio_get_level(GPIO_NUM_0) == 0);
     bool plus_down = (gpio_get_level(GPIO_NUM_4) == 0);
-    if (now_ms - self->last_vol_key_ms_ >= 250) {
+    if (!s.resyncing && now_ms - self->last_vol_key_ms_ >= 250) {
         if (plus_down && !self->last_plus_down_) {
             music_cast::change_volume(5);
             self->last_vol_key_ms_ = now_ms;
@@ -331,6 +432,10 @@ bool MusicCastApp::close()
     music_cast::stop_playback();
     if (timer_) { lv_timer_delete(timer_); timer_ = nullptr; }
     if (root_) { lv_obj_delete(root_); root_ = nullptr; }
+    if (qr_buf_) { heap_caps_free(qr_buf_); qr_buf_ = nullptr; }
+    qr_panel_ = qr_canvas_ = qr_hint_label_ = spinner_ = nullptr;
+    last_loading_view_ = false;
+    shown_qr_seq_ = -1;
     title_label_ = artist_label_ = time_label_ = status_label_ = vol_bar_ = nullptr;
     pause_btn_ = pause_lbl_ = nullptr;
     src_lbl_ = nullptr;

@@ -43,7 +43,7 @@ public:
             shutdown_fired = true;
             return Action::shutdown;
         }
-        return now - last_activity >= 120000 ? Action::idle : Action::none;
+        return now - last_activity >= 10000 ? Action::idle : Action::none;
     }
 private:
     bool wait_release = true, candidate = false, pressed = false, shutdown_fired = false;

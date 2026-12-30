@@ -1,5 +1,5 @@
 from pathlib import Path
-import unittest, subprocess, tempfile, re, hashlib, struct
+import unittest, subprocess, tempfile, re, hashlib, struct, os
 
 ROOT = Path(__file__).resolve().parents[1]
 BSP = ROOT / 'components/esp32_s3_touch_lcd_1_54/esp32_s3_touch_lcd_1_54.c'
@@ -48,8 +48,11 @@ class Desktop(unittest.TestCase):
         self.assertIn('qplay://1', ctrl_src)
         self.assertIn('SetVolume', ctrl_src)
         self.assertIn('RenderingControl:1', ctrl_src)
-        self.assertIn('esp_crt_bundle_attach', ctrl_src)
-        self.assertIn('fetch_cloud_cookie', ctrl_src)
+        qq_src = (ROOT/'main/qq_qr_login.cpp').read_text(encoding='utf-8')
+        self.assertIn('esp_crt_bundle_attach', qq_src)
+        self.assertNotIn('fetch_cloud_cookie', ctrl_src)
+        self.assertNotIn('QQ_MUSIC_COOKIE', ctrl_src)
+        self.assertIn('qq_qr::run_login', ctrl_src)
         self.assertIn('SetPlayMode', ctrl_src)
         app_src = (ROOT/'main/music_cast_app.cpp').read_text()
         self.assertIn('music_cast_icons::shuffle', app_src)
@@ -91,7 +94,7 @@ class Desktop(unittest.TestCase):
             self.assertIn(ch, syms)
 
     def test_music_cast_parse(self):
-        idf_cjson = Path('D:/Program Files/esp/v5.5.6/esp-idf/components/json/cJSON')
+        idf_cjson = Path(os.environ.get('IDF_PATH', 'D:/Program Files/esp/v5.5.6/esp-idf')) / 'components/json/cJSON'
         self.assertTrue((idf_cjson / 'cJSON.c').exists())
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -150,7 +153,11 @@ class Desktop(unittest.TestCase):
     def test_no_writes(self):
         for base in [ROOT/'main', ROOT/'components/Settings', ROOT/'components/app_support']:
             for path in base.rglob('*.cpp'):
-                self.assertNotRegex(path.read_text(),r'nvs_flash_erase|nvs_set_|nvs_commit|esp_ota_set_boot_partition|esp_partition_(write|erase)')
+                # QQ Fav local cookie/mode persistence is isolated in qq_qr_login.cpp; never allow flash erase.
+                if path.name != 'qq_qr_login.cpp':
+                    self.assertNotRegex(path.read_text(),r'nvs_flash_erase|nvs_set_|nvs_commit|esp_ota_set_boot_partition|esp_partition_(write|erase)')
+                else:
+                    self.assertNotRegex(path.read_text(),r'nvs_flash_erase|esp_ota_set_boot_partition|esp_partition_(write|erase)')
                 if path.name != 'usb_msc_ctrl.cpp':
                     self.assertNotIn('esp_restart(', path.read_text())
 

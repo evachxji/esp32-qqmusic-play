@@ -9,8 +9,8 @@ int main() {
         return p.sample(ms,down,input);
     };
     assert(sample(0)==Action::none);
-    assert(sample(119999)==Action::none);
-    assert(sample(120000)==Action::idle);
+    assert(sample(9999)==Action::none);
+    assert(sample(10000)==Action::idle);
     p.woke(125000);
     assert(sample(125010,true)==Action::none);
     assert(sample(126000,true)==Action::none);
@@ -33,8 +33,8 @@ int main() {
     assert(sample(134100)==Action::none);
     assert(sample(134140)==Action::none);
     assert(sample(254100,false,true)==Action::none);
-    assert(sample(374099)==Action::none);
-    assert(sample(374100)==Action::idle);
+    assert(sample(264099)==Action::none);
+    assert(sample(264100)==Action::idle);
     PowerPolicy boot;
     assert(boot.sample(100,true,false)==Action::none);
     assert(boot.sample(700,false,false)==Action::none);

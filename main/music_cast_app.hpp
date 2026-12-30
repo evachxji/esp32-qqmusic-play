@@ -39,6 +39,13 @@ private:
     int64_t last_vol_key_ms_ = 0;
     lv_obj_t *pause_btn_ = nullptr;
     lv_obj_t *src_lbl_ = nullptr;
+    lv_obj_t *qr_panel_ = nullptr;
+    lv_obj_t *qr_canvas_ = nullptr;
+    lv_obj_t *qr_hint_label_ = nullptr;
+    lv_obj_t *spinner_ = nullptr;
+    bool last_loading_view_ = false;
+    uint16_t *qr_buf_ = nullptr;
+    int shown_qr_seq_ = -1;
     int last_source_ = 0;
     lv_obj_t *pause_lbl_ = nullptr;
     lv_obj_t *mode_img_ = nullptr;

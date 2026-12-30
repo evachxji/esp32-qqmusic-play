@@ -1,6 +1,7 @@
 #include "power.hpp"
 #include "power_policy.hpp"
 #include "usb_msc_ctrl.hpp"
+#include "music_cast_ctrl.hpp"
 #include "app_support.hpp"
 #include "settings_service.h"
 #include "esp_check.h"
@@ -194,7 +195,8 @@ void power_task(void *)
         if (boot && !boot_held && now - last_boot >= 80) { ++boot_presses; last_boot = now; }
         boot_held = boot;
         bool active = touched.exchange(false) || boot || !gpio_get_level(PLUS);
-        auto action = policy.sample(now, !gpio_get_level(PWR), active);
+        bool qr_busy = (music_cast::snapshot().state == music_cast::State::kQrLogin);
+        auto action = policy.sample(now, !gpio_get_level(PWR), active || qr_busy);
         if (usb_msc::state() != usb_msc::State::kIdle) {
             if (action == PowerPolicy::Action::button || action == PowerPolicy::Action::shutdown) {
                 usb_msc::request_exit();
@@ -224,7 +226,7 @@ void power_task(void *)
                 music_pwr_short.store(true);
                 policy.woke(now_ms());
             } else if (action == PowerPolicy::Action::button || action == PowerPolicy::Action::idle) {
-                ESP_LOGI(TAG, "Enter: %s", action == PowerPolicy::Action::idle ? "idle 120s" : "PWR");
+                ESP_LOGI(TAG, "Enter: %s", action == PowerPolicy::Action::idle ? "idle 10s" : "PWR");
                 if (enter_standby(&standby_brightness)) standby = true;
                 policy.woke(now_ms());
             } else {

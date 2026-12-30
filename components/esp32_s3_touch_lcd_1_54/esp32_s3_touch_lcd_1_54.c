@@ -362,7 +362,7 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
         .miso_io_num = GPIO_NUM_NC,
         .quadwp_io_num = GPIO_NUM_NC,
         .quadhd_io_num = GPIO_NUM_NC,
-        .max_transfer_sz = BSP_LCD_H_RES * 50 * sizeof(uint16_t),
+        .max_transfer_sz = BSP_LCD_H_RES * 20 * sizeof(uint16_t),
     };
     ESP_ERROR_CHECK(spi_bus_initialize(EXAMPLE_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
@@ -450,7 +450,7 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
             .rotation = cfg->rotation,
             .hor_res = BSP_LCD_H_RES,
             .ver_res = BSP_LCD_V_RES,
-            .buffer_height = 50,
+            .buffer_height = 20,
             .use_psram = true,
             .enable_ppa_accel = false,
             .require_double_buffer = true,

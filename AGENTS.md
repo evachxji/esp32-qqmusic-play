@@ -77,6 +77,11 @@
 - 用户反馈“自带的 key 键和 boot 键调节音量失效”：已用 `verify-flash` 证明 `factory` 和 `ota_0` 与原始备份 100% 一致（非固件损坏），并已加固 `otadata` 槽位计算；已向用户解释各系统按键区别并请其在**小智 AI 界面**短按测试、观察屏幕 `VOLUME X` 通知。**该问题仍待用户反馈结果，后续先跟进此项，不要宣称已修复或已验证。**
 - `AIChats` → 小智 → 双击 BOOT 回桌面的往返尚未整机实测（仅代码逻辑保护），若用户测试可顺便确认。
 
+## 8.1 QQ Fav 本机扫码与 NVS 约定（真机已验证）
+- 固件 Cookie 只来自本机 NVS `qq_fav.cookie`（不再从云端或 `QQ_MUSIC_COOKIE` 拉取）；扫码二维码本地 180s 刷新，服务端 `code=65` 为失效立即换新、`code=67` 为「二维码认证中」继续轮询同一 `qrsig` 到 `code=0`。
+- `power.cpp` 为保护 WiFi 凭据会把 `nvs` 挂成只读；`qq_qr::ensure_nvs_rw()` 在开机读完 WiFi 后于 RAM 中 deinit 再以 `readonly=false` 重挂载（不擦 Flash，WiFi 仍走 `WIFI_STORAGE_RAM`）。修改 NVS 相关代码必须保留此流程，切勿调用 `nvs_flash_erase`。
+- BSP `esp32_s3_touch_lcd_1_54.c` 的 `buffer_height`/`max_transfer_sz` 固定为 `20` 行（9.6KB SPI DMA 分片），切勿改回 50（内部内存不足会导致刷屏 `ESP_ERR_NO_MEM` 卡在旧画面）。
+
 ## 9. 常用文件与目录索引
 - 根说明文档：`README.md`（设备硬件 GPIO 表、分区表、功能逻辑、验证清单）
 - 原厂省电补丁工程：`factory-power/`（模块源码、镜像补丁器、10 项回归、刷写/恢复脚本）
