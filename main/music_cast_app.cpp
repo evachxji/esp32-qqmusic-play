@@ -1,5 +1,6 @@
 #include "music_cast_app.hpp"
 #include "music_cast_ctrl.hpp"
+#include "music_cast_parse.hpp"
 #include "music_cast_util.hpp"
 #include "music_cast_icons.h"
 #include "power.hpp"
@@ -15,7 +16,7 @@ extern "C" { LV_FONT_DECLARE(lv_font_qq_cjk_16); }
 
 namespace {
 constexpr uint32_t BG = 0x141c28, BLUE = 0x2563eb, GREEN = 0x16a34a, ACCENT = 0xd84343, MUTED = 0x9fb0c7;
-constexpr uint32_t BTN_BG = 0x263449, PURPLE = 0x7c3aed;
+constexpr uint32_t BTN_BG = 0x263449, PURPLE = 0x7c3aed, TEAL = 0x0d9488;
 
 /* Match app_ui::box pattern: clear brookesia theme styles first so positions & colors are exact. */
 lv_obj_t *make_box(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color, int radius, bool clickable)
@@ -82,8 +83,8 @@ bool MusicCastApp::run()
 
     // Top single status slot: temporary volume bar OR toast text (never both, never persistent Vol text)
     vol_bar_ = lv_bar_create(root_);
-    lv_obj_set_size(vol_bar_, 160, 12);
-    lv_obj_set_pos(vol_bar_, 40, 14);
+    lv_obj_set_size(vol_bar_, 100, 12);
+    lv_obj_set_pos(vol_bar_, 8, 18);
     lv_obj_set_style_radius(vol_bar_, 6, LV_PART_MAIN);
     lv_obj_set_style_bg_color(vol_bar_, lv_color_hex(0x334155), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(vol_bar_, LV_OPA_COVER, LV_PART_MAIN);
@@ -96,7 +97,7 @@ bool MusicCastApp::run()
     lv_bar_set_value(vol_bar_, 0, LV_ANIM_OFF);
     lv_obj_add_flag(vol_bar_, LV_OBJ_FLAG_HIDDEN);
 
-    status_label_ = make_label(root_, "", 40, 11, 160, &lv_font_qq_cjk_16, 0xffffff);
+    status_label_ = make_label(root_, "", 2, 11, 112, &lv_font_qq_cjk_16, 0xffffff);
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_DOT);
 
     // Song title starts right below volume row (no status row above it when playing)
@@ -108,14 +109,22 @@ bool MusicCastApp::run()
 
     time_label_ = make_label(root_, "--:-- / --:--", 10, 88, 220, &lv_font_montserrat_16, MUTED);
 
-    // 2x2 button grid: top-left Play/Pause, top-right Next, bottom-left Mode icon, bottom-right Exit
+    // 2x2 button grid: top-left Play/Pause, top-right Next, bottom-left Mode icon, bottom-right Source cycle
     make_btn(root_, 12, 132, 102, 46, "暂停", &lv_font_qq_cjk_16, BLUE, on_toggle, nullptr, &pause_lbl_);
     make_btn(root_, 126, 132, 102, 46, "下一首", &lv_font_qq_cjk_16, GREEN, on_next, nullptr);
     lv_obj_t *mode_btn = make_btn(root_, 12, 184, 102, 46, nullptr, &lv_font_montserrat_16, PURPLE, on_mode, this);
     mode_img_ = lv_image_create(mode_btn);
     lv_image_set_src(mode_img_, &music_cast_icons::loop);
     lv_obj_center(mode_img_);
-    make_btn(root_, 126, 184, 102, 46, "退出", &lv_font_qq_cjk_16, ACCENT, on_exit, this);
+    last_source_ = music_cast::snapshot().source;
+    make_btn(root_, 126, 184, 102, 46, music_cast::source_label(last_source_), &lv_font_qq_cjk_16, TEAL, on_source_cycle, this, &src_lbl_);
+
+    // Top-right Exit button (same width as grid buttons) + enlarged 120x120 top-right quarter touch area
+    make_btn(root_, 126, 6, 102, 34, "退出", &lv_font_qq_cjk_16, ACCENT, on_exit, this);
+    lv_obj_t *exit_hit = make_box(root_, 120, 0, 120, 120, BG, 0, true);
+    lv_obj_set_style_bg_opa(exit_hit, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_opa(exit_hit, LV_OPA_10, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(exit_hit, on_exit, LV_EVENT_CLICKED, this);
 
     gpio_config_t kcfg = {};
     kcfg.pin_bit_mask = (1ULL << GPIO_NUM_0) | (1ULL << GPIO_NUM_4);
@@ -215,6 +224,19 @@ void MusicCastApp::poll(lv_timer_t *t)
         self->toast_random_ = s.random_mode;
         self->top_status_until_ms_ = now_ms + 2000;
     }
+    if (s.source != self->last_source_) {
+        self->last_source_ = s.source;
+        self->top_status_ = TopStatus::kSource;
+        self->top_status_until_ms_ = now_ms + 2000;
+    }
+    if (self->src_lbl_) {
+        const char *want_src = music_cast::source_label(s.source);
+        if (strcmp(lv_label_get_text(self->src_lbl_), want_src) != 0) {
+            lv_label_set_text(self->src_lbl_, want_src);
+            lv_obj_center(self->src_lbl_);
+        }
+    }
+
     const lv_image_dsc_t *want_icon = s.random_mode ? &music_cast_icons::shuffle : &music_cast_icons::loop;
     if (self->mode_img_ && lv_image_get_src(self->mode_img_) != want_icon) {
         lv_image_set_src(self->mode_img_, want_icon);
@@ -260,9 +282,10 @@ void MusicCastApp::poll(lv_timer_t *t)
         const char *txt = "";
         if (slot_active && self->top_status_ == TopStatus::kMode) txt = self->toast_random_ ? "随机播放" : "循环播放";
         else if (slot_active && self->top_status_ == TopStatus::kPause) txt = self->toast_pause_ ? "暂停" : "播放";
+        else if (slot_active && self->top_status_ == TopStatus::kSource) txt = music_cast::source_label(s.source);
         if (strcmp(lv_label_get_text(self->status_label_), txt) != 0) {
             lv_label_set_text(self->status_label_, txt);
-            lv_obj_align(self->status_label_, LV_ALIGN_TOP_MID, 0, 11);
+            lv_obj_set_pos(self->status_label_, 2, 11);
         }
     }
 }
@@ -278,6 +301,7 @@ void MusicCastApp::on_exit(lv_event_t *e)
 }
 
 void MusicCastApp::on_mode(lv_event_t *) { music_cast::toggle_play_mode(); }
+void MusicCastApp::on_source_cycle(lv_event_t *) { music_cast::cycle_source(); }
 
 bool MusicCastApp::back()
 {
@@ -309,6 +333,7 @@ bool MusicCastApp::close()
     if (root_) { lv_obj_delete(root_); root_ = nullptr; }
     title_label_ = artist_label_ = time_label_ = status_label_ = vol_bar_ = nullptr;
     pause_btn_ = pause_lbl_ = nullptr;
+    src_lbl_ = nullptr;
     mode_img_ = nullptr;
     mode_inited_ = false;
     last_random_mode_ = false;

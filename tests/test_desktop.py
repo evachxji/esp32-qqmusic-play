@@ -75,6 +75,32 @@ class Desktop(unittest.TestCase):
         self.assertIn('set_music_cast_pwr_intercept(true)', app_src)
         self.assertNotIn('(BOOT- / KEY+)', app_src)
         self.assertNotIn('esp_wifi_set_config(', ctrl_src)  # WiFi owned by power.cpp
+        parse_src = (ROOT/'main/music_cast_parse.hpp').read_text()
+        self.assertIn('GetRadarSong', parse_src)
+        self.assertIn('uniform_get_Dissinfo', parse_src)
+        self.assertIn('cycle_source', ctrl_src)
+        self.assertIn('active_source != music_cast::kSrcDaily', ctrl_src)
+        self.assertNotIn('make_btn(root_, 126, 184, 102, 46, "退出"', app_src)
+        self.assertIn('music_cast::source_label(last_source_)', app_src)
+        self.assertIn('make_btn(root_, 126, 6, 102,', app_src)
+        self.assertIn('make_box(root_, 120, 0, 120, 120', app_src)
+        self.assertIn('on_source_cycle', app_src)
+        font_head = (ROOT/'main/lv_font_qq_cjk_16.c').read_text().splitlines()[:6]
+        syms = re.search(r'--symbols (.*)', font_head[3]).group(1)
+        for ch in set('收藏刷歌首退出随机播放循环暂停继续下一首'):
+            self.assertIn(ch, syms)
+
+    def test_music_cast_parse(self):
+        idf_cjson = Path('D:/Program Files/esp/v5.5.6/esp-idf/components/json/cJSON')
+        self.assertTrue((idf_cjson / 'cJSON.c').exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cobj = t / 'cjson.o'
+            exe = t / 'mcp.exe'
+            subprocess.run(['gcc', '-std=c99', '-O2', '-I', str(idf_cjson), '-c', str(idf_cjson / 'cJSON.c'), '-o', str(cobj)], check=True)
+            subprocess.run(['g++', '-std=c++17', '-Wall', '-Werror', '-I', str(ROOT/'main'), '-I', str(idf_cjson),
+                            str(ROOT/'tests/music_cast_parse.cpp'), str(cobj), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
 
     def test_usb_msc_integration(self):
         main_src = (ROOT/'main/main.cpp').read_text()

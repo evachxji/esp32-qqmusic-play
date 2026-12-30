@@ -14,6 +14,7 @@ struct Snapshot {
     int error_code;   // non-zero when state == kError
     int volume;       // speaker volume 0..100 (-1 if unknown)
     bool random_mode; // true=random/shuffle, false=repeat-all loop
+    int source = 0;   // 0=收藏 1=刷歌 2=30首
 };
 
 Snapshot snapshot();
@@ -25,5 +26,6 @@ void toggle_pause();
 void next_track();
 void change_volume(int delta);
 void toggle_play_mode();
+int cycle_source();   // cycle 收藏->刷歌->30首 and push to speaker immediately
 
 } // namespace music_cast

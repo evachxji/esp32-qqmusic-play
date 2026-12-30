@@ -1,5 +1,6 @@
 #include "music_cast_ctrl.hpp"
 #include "music_cast_util.hpp"
+#include "music_cast_parse.hpp"
 #include "qq_music_cookie.h"
 #include "cookie_cloud_config.h"
 #include "power.hpp"
@@ -37,10 +38,7 @@ constexpr char RC_SVC[] = "urn:schemas-upnp-org:service:RenderingControl:1";
 constexpr int PAGE_SIZE = 16;
 constexpr int REFILL_MAX_TRACKS = 200; // speaker queue capacity is 300
 
-struct Track {
-    std::string title, artist, album, url, songid;
-    int dur_sec = 180;
-};
+using music_cast::Track;
 
 std::atomic<music_cast::State> state_{music_cast::State::kIdle};
 std::atomic<bool> task_running_{false};
@@ -50,6 +48,7 @@ std::atomic<int> cmd_{0}; // 1=toggle pause, 2=next, 3=toggle play mode
 std::atomic<int> track_{1}, track_count_{0}, pos_sec_{0}, dur_sec_{0}, error_code_{0};
 std::atomic<bool> paused_{false};
 std::atomic<bool> random_mode_{false};
+std::atomic<int> source_{0}; // 0=收藏 1=刷歌 2=30首
 std::atomic<int> volume_{-1};
 std::atomic<int> vol_delta_{0};
 
@@ -433,6 +432,140 @@ std::vector<Track> fetch_fav_page(int begin, int &out_page_songs, const std::str
     return out;
 }
 
+// Read large playlist JSON into external PSRAM so internal RAM and the 90KB std::string cap are not hit.
+struct PsramText {
+    char *p = nullptr;
+    size_t len = 0;
+    PsramText() = default;
+    PsramText(const PsramText &) = delete;
+    PsramText &operator=(const PsramText &) = delete;
+    PsramText(PsramText &&o) : p(o.p), len(o.len) { o.p = nullptr; o.len = 0; }
+    ~PsramText() { if (p) heap_caps_free(p); }
+};
+
+PsramText get_body_psram(const std::string &url, const char *referer, const std::string &cookie, size_t cap)
+{
+    PsramText out;
+    esp_http_client_config_t cfg = {};
+    cfg.url = url.c_str();
+    cfg.method = HTTP_METHOD_GET;
+    cfg.timeout_ms = 10000;
+    cfg.buffer_size = 2048;
+    cfg.buffer_size_tx = 4096;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return out;
+    esp_http_client_set_header(client, "User-Agent", "Mozilla/5.0");
+    esp_http_client_set_header(client, "Referer", referer);
+    if (!cookie.empty()) esp_http_client_set_header(client, "Cookie", cookie.c_str());
+
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(client);
+        if (esp_http_client_get_status_code(client) == 200) {
+            out.p = static_cast<char *>(heap_caps_malloc(cap + 1, MALLOC_CAP_SPIRAM));
+            if (!out.p) {
+                ESP_LOGE(TAG, "PSRAM alloc %u failed", (unsigned)(cap + 1));
+            } else {
+                while (out.len < cap && !stop_req_.load()) {
+                    size_t room = cap - out.len;
+                    int want = room > 2048 ? 2048 : static_cast<int>(room);
+                    int n = esp_http_client_read(client, out.p + out.len, want);
+                    if (n <= 0) break;
+                    out.len += static_cast<size_t>(n);
+                }
+                out.p[out.len] = '\0';
+                if (out.len >= cap) ESP_LOGW(TAG, "psram body hit cap %u", (unsigned)cap);
+            }
+        } else {
+            ESP_LOGW(TAG, "http GET(psram) status=%d", esp_http_client_get_status_code(client));
+        }
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return out;
+}
+
+// Resolve vkey URLs for metas[begin..end) in sub-batches of PAGE_SIZE (small JSON DOM per batch).
+void fetch_vkey_for_metas(const std::vector<music_cast::SongMeta> &metas, size_t begin, size_t end,
+                          const std::string &cookie, std::vector<Track> &out)
+{
+    const std::string uin = music_cast::extract_uin(cookie.c_str());
+    for (size_t b = begin; b < end && !stop_req_.load(); b += PAGE_SIZE) {
+        size_t e = (b + PAGE_SIZE < end) ? (b + PAGE_SIZE) : end;
+        std::string mids_json, types_json;
+        std::vector<music_cast::SongMeta> sub;
+        sub.reserve(e - b);
+        for (size_t i = b; i < e; ++i) {
+            if (i > b) { mids_json += ","; types_json += ","; }
+            mids_json += "\"" + metas[i].mid + "\"";
+            types_json += std::to_string(metas[i].type >= 0 ? metas[i].type : 0);
+            sub.push_back(metas[i]);
+        }
+        std::string vbody = std::string(
+            "{\"req_0\":{\"module\":\"vkey.GetVkeyServer\",\"method\":\"CgiGetVkey\",\"param\":{"
+            "\"guid\":\"2796982635\",\"songmid\":[") + mids_json + "],\"songtype\":[" + types_json +
+            "],\"uin\":\"" + uin + "\",\"loginflag\":1,\"platform\":\"20\"}},"
+            "\"comm\":{\"uin\":" + uin + ",\"format\":\"json\",\"ct\":24,\"cv\":0}}";
+        std::string vurl = std::string("http://u.y.qq.com/cgi-bin/musicu.fcg?-=getplaysongvkey&g_tk=5381&loginUin=") +
+            uin + "&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&data=" +
+            music_cast::url_encode(vbody);
+        std::string vraw = get_body(vurl, "https://y.qq.com/", cookie);
+        if (!vraw.empty()) music_cast::parse_vkey_tracks(vraw.data(), vraw.size(), sub, out);
+        vraw.clear(); vraw.shrink_to_fit();
+    }
+}
+
+// 每日30首: dirid 202 returns all 30 songs (~143KB raw); parse per-song in PSRAM then 2 vkey batches.
+void fetch_daily_tracks(const std::string &cookie, std::vector<Track> &out)
+{
+    std::vector<music_cast::SongMeta> metas;
+    {
+        std::string url = music_cast::build_source_list_url(music_cast::kSrcDaily, 1, music_cast::extract_uin(cookie.c_str()));
+        PsramText raw = get_body_psram(url, "https://y.qq.com/n/ryqq/playlist/202", cookie, 200 * 1024);
+        if (!raw.p || raw.len == 0) return;
+        music_cast::for_each_json_object(raw.p, raw.len, "songlist", [&](const char *p, size_t n) {
+            if (metas.size() >= 30) return;
+            music_cast::SongMeta m;
+            if (music_cast::parse_song_meta_json(p, n, false, m)) metas.push_back(std::move(m));
+        });
+    }
+    ESP_LOGI(TAG, "daily30 metas=%u", (unsigned)metas.size());
+    fetch_vkey_for_metas(metas, 0, metas.size(), cookie, out);
+}
+
+// 刷歌模式: GetRadarSong pages (~5 songs each). Pull up to 2 pages per batch, dedup by mid, 1 vkey batch.
+void fetch_radar_tracks(const std::string &cookie, int &radar_page, std::vector<std::string> &seen, std::vector<Track> &out)
+{
+    std::vector<music_cast::SongMeta> batch_metas;
+    std::string uin = music_cast::extract_uin(cookie.c_str());
+    for (int pages = 0; pages < 2 && batch_metas.size() < 16 && !stop_req_.load(); ++pages) {
+        int page = radar_page < 1 ? 1 : radar_page;
+        radar_page = (page >= 100) ? 1 : (page + 1);
+        std::vector<music_cast::SongMeta> page_metas;
+        {
+            std::string url = music_cast::build_source_list_url(music_cast::kSrcRadar, page, uin);
+            PsramText raw = get_body_psram(url, "https://y.qq.com/", cookie, 128 * 1024);
+            if (!raw.p || raw.len == 0) continue;
+            int objs = music_cast::for_each_json_object(raw.p, raw.len, "VecSongs", [&](const char *p, size_t n) {
+                music_cast::SongMeta m;
+                if (music_cast::parse_song_meta_json(p, n, true, m)) page_metas.push_back(std::move(m));
+            });
+            if (objs == 0) { radar_page = 1; continue; }
+        }
+        for (auto &m : page_metas) {
+            if (batch_metas.size() >= 16) break;
+            bool dup = false;
+            for (const auto &s : seen) if (s == m.mid) { dup = true; break; }
+            for (const auto &b : batch_metas) if (b.mid == m.mid) { dup = true; break; }
+            if (dup) continue;
+            seen.push_back(m.mid);
+            batch_metas.push_back(std::move(m));
+        }
+    }
+    while (seen.size() > 400) seen.erase(seen.begin(), seen.begin() + 100);
+    ESP_LOGI(TAG, "radar batch metas=%u next_page=%d seen=%u", (unsigned)batch_metas.size(), radar_page, (unsigned)seen.size());
+    fetch_vkey_for_metas(batch_metas, 0, batch_metas.size(), cookie, out);
+}
+
 std::string build_tracks_meta_xml(const std::vector<Track> &tracks)
 {
     std::string tj;
@@ -516,21 +649,39 @@ void worker_task(void *)
     std::string cookie = fetch_cloud_cookie();
     if (cookie.empty()) cookie = QQ_MUSIC_COOKIE;
 
-    int first_page_songs = 0, total_songs = 0, init_begin = 0;
-    std::vector<Track> tracks = fetch_fav_page(0, first_page_songs, cookie, &total_songs);
-    if (tracks.empty() && !stop_req_.load()) {
-        std::string c2 = fetch_cloud_cookie();
-        if (!c2.empty()) { cookie = c2; tracks = fetch_fav_page(0, first_page_songs, cookie, &total_songs); }
-    }
-    if (random_mode_.load() && total_songs > PAGE_SIZE && !stop_req_.load()) {
-        int off = static_cast<int>(esp_random() % static_cast<uint32_t>(total_songs));
-        int ps = 0;
-        std::vector<Track> rnd = fetch_fav_page(off, ps, cookie);
-        if (!rnd.empty()) {
-            tracks = rnd;
-            init_begin = off;
-            first_page_songs = ps;
-            ESP_LOGI(TAG, "random mode startup: first track from fav offset %d/%d (%s)", off, total_songs, tracks[0].title.c_str());
+    int active_source = source_.load();
+    int radar_page = 1;
+    std::vector<std::string> radar_seen;
+    int first_page_songs = 0, total_songs = 0, init_begin = 0, fav_offset = 0;
+    std::vector<Track> tracks;
+    if (active_source == music_cast::kSrcFav) {
+        tracks = fetch_fav_page(0, first_page_songs, cookie, &total_songs);
+        if (tracks.empty() && !stop_req_.load()) {
+            std::string c2 = fetch_cloud_cookie();
+            if (!c2.empty()) { cookie = c2; tracks = fetch_fav_page(0, first_page_songs, cookie, &total_songs); }
+        }
+        if (random_mode_.load() && total_songs > PAGE_SIZE && !stop_req_.load()) {
+            int off = static_cast<int>(esp_random() % static_cast<uint32_t>(total_songs));
+            int ps = 0;
+            std::vector<Track> rnd = fetch_fav_page(off, ps, cookie);
+            if (!rnd.empty()) {
+                tracks = rnd;
+                init_begin = off;
+                first_page_songs = ps;
+                ESP_LOGI(TAG, "random mode startup: first track from fav offset %d/%d (%s)", off, total_songs, tracks[0].title.c_str());
+            }
+        }
+        fav_offset = (first_page_songs < PAGE_SIZE) ? 0 : (init_begin + PAGE_SIZE);
+    } else {
+        if (active_source == music_cast::kSrcDaily) fetch_daily_tracks(cookie, tracks);
+        else fetch_radar_tracks(cookie, radar_page, radar_seen, tracks);
+        if (tracks.empty() && !stop_req_.load()) {
+            std::string c2 = fetch_cloud_cookie();
+            if (!c2.empty()) {
+                cookie = c2;
+                if (active_source == music_cast::kSrcDaily) fetch_daily_tracks(cookie, tracks);
+                else fetch_radar_tracks(cookie, radar_page, radar_seen, tracks);
+            }
         }
     }
     if (stop_req_.load()) { finish_exit(); return; }
@@ -562,7 +713,6 @@ void worker_task(void *)
     paused_ = false;
     state_ = music_cast::State::kPlaying;
     volume_ = get_speaker_volume();
-    int fav_offset = (first_page_songs < PAGE_SIZE) ? 0 : (init_begin + PAGE_SIZE);
     int64_t refill_next_ms = esp_timer_get_time() / 1000 + 12000;
     auto now_ms = []() { return esp_timer_get_time() / 1000; };
 
@@ -595,6 +745,75 @@ void worker_task(void *)
                 refill_next_ms = now_ms() + 10000;
                 ESP_LOGI(TAG, "WiFi reconnected: baseline resynced track=%d pos=%ds (no seek/push)", track_.load(), pos_sec_.load());
             }
+            continue;
+        }
+
+        int want_src = source_.load();
+        if (want_src != active_source) {
+            active_source = want_src;
+            ESP_LOGI(TAG, "switch source -> %d (%s)", active_source, music_cast::source_label(active_source));
+            state_ = music_cast::State::kLoading;
+            error_code_ = 0;
+            std::vector<Track> next;
+            if (active_source == music_cast::kSrcFav) {
+                int fp = 0, total_n = 0, off_b = 0;
+                next = fetch_fav_page(0, fp, cookie, &total_n);
+                if (next.empty() && !stop_req_.load()) {
+                    std::string c2 = fetch_cloud_cookie();
+                    if (!c2.empty()) { cookie = c2; next = fetch_fav_page(0, fp, cookie, &total_n); }
+                }
+                if (random_mode_.load() && total_n > PAGE_SIZE && !stop_req_.load()) {
+                    int off = static_cast<int>(esp_random() % static_cast<uint32_t>(total_n));
+                    int ps = 0;
+                    std::vector<Track> rnd = fetch_fav_page(off, ps, cookie);
+                    if (!rnd.empty()) { next = rnd; off_b = off; fp = ps; }
+                }
+                fav_offset = (fp < PAGE_SIZE) ? 0 : (off_b + PAGE_SIZE);
+            } else {
+                fav_offset = 0;
+                if (active_source == music_cast::kSrcDaily) fetch_daily_tracks(cookie, next);
+                else fetch_radar_tracks(cookie, radar_page, radar_seen, next);
+                if (next.empty() && !stop_req_.load()) {
+                    std::string c2 = fetch_cloud_cookie();
+                    if (!c2.empty()) {
+                        cookie = c2;
+                        if (active_source == music_cast::kSrcDaily) fetch_daily_tracks(cookie, next);
+                        else fetch_radar_tracks(cookie, radar_page, radar_seen, next);
+                    }
+                }
+            }
+            if (stop_req_.load()) { next.clear(); break; }
+            if (source_.load() != active_source) {
+                state_ = paused_.load() ? music_cast::State::kPaused : music_cast::State::kPlaying;
+                continue;
+            }
+            if (next.empty()) {
+                set_err(2);
+                tick = 0;
+                refill_next_ms = now_ms() + 30000;
+                continue;
+            }
+            state_ = music_cast::State::kPushing;
+            track_count_ = static_cast<int>(next.size());
+            track_ = 1; dur_sec_ = next[0].dur_sec; pos_sec_ = 0;
+            set_now_meta(next[0].title, next[0].artist);
+            bool pushed = push_queue(next);
+            if (!pushed && !stop_req_.load()) pushed = push_queue(next);
+            if (!pushed && !stop_req_.load()) {
+                set_err(3);
+                tick = 0;
+                refill_next_ms = now_ms() + 30000;
+                continue;
+            }
+            if (stop_req_.load()) { next.clear(); break; }
+            queue_meta = next;
+            next.clear(); next.shrink_to_fit();
+            paused_ = false;
+            state_ = music_cast::State::kPlaying;
+            cmd_ = 0; vol_delta_ = 0;
+            tick = 0;
+            refill_next_ms = now_ms() + 12000;
+            ESP_LOGI(TAG, "source %d pushed immediately with %d tracks", active_source, (int)queue_meta.size());
             continue;
         }
 
@@ -645,15 +864,21 @@ void worker_task(void *)
             }
         }
 
-        if (now_ms() >= refill_next_ms && cmd_.load() == 0 && state_.load() == music_cast::State::kPlaying &&
+        if (now_ms() >= refill_next_ms && cmd_.load() == 0 && source_.load() == active_source &&
+            state_.load() == music_cast::State::kPlaying && active_source != music_cast::kSrcDaily &&
             static_cast<int>(queue_meta.size()) < REFILL_MAX_TRACKS) {
             refill_next_ms = now_ms() + 12000;
-            int page_songs = 0;
-            std::vector<Track> more = fetch_fav_page(fav_offset, page_songs, cookie);
-            if (page_songs == 0) fav_offset = 0;
-            else {
-                fav_offset += PAGE_SIZE;
-                if (page_songs < PAGE_SIZE) fav_offset = 0;
+            std::vector<Track> more;
+            if (active_source == music_cast::kSrcRadar) {
+                fetch_radar_tracks(cookie, radar_page, radar_seen, more);
+            } else {
+                int page_songs = 0;
+                more = fetch_fav_page(fav_offset, page_songs, cookie);
+                if (page_songs == 0) fav_offset = 0;
+                else {
+                    fav_offset += PAGE_SIZE;
+                    if (page_songs < PAGE_SIZE) fav_offset = 0;
+                }
             }
             if (!more.empty() && !stop_req_.load() && state_.load() == music_cast::State::kPlaying) {
                 int room = REFILL_MAX_TRACKS - static_cast<int>(queue_meta.size());
@@ -679,7 +904,7 @@ namespace music_cast {
 
 Snapshot snapshot()
 {
-    return {state_.load(), track_.load(), track_count_.load(), pos_sec_.load(), dur_sec_.load(), error_code_.load(), volume_.load(), random_mode_.load()};
+    return {state_.load(), track_.load(), track_count_.load(), pos_sec_.load(), dur_sec_.load(), error_code_.load(), volume_.load(), random_mode_.load(), source_.load()};
 }
 
 void get_now_meta(char *title, size_t tcap, char *artist, size_t acap)
@@ -708,5 +933,13 @@ void toggle_pause() { cmd_ = 1; }
 void next_track() { cmd_ = 2; }
 void change_volume(int delta) { vol_delta_.fetch_add(delta); }
 void toggle_play_mode() { random_mode_ = !random_mode_.load(); cmd_ = 3; }
+
+int cycle_source()
+{
+    int next_s = music_cast::next_source(source_.load());
+    source_.store(next_s);
+    if (!task_running_.load()) start();
+    return next_s;
+}
 
 } // namespace music_cast

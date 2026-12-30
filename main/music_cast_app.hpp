@@ -26,6 +26,7 @@ private:
     static void on_next(lv_event_t *);
     static void on_exit(lv_event_t *);
     static void on_mode(lv_event_t *);
+    static void on_source_cycle(lv_event_t *);
 
     lv_obj_t *root_ = nullptr;
     lv_obj_t *title_label_ = nullptr;
@@ -37,12 +38,14 @@ private:
     bool last_plus_down_ = false;
     int64_t last_vol_key_ms_ = 0;
     lv_obj_t *pause_btn_ = nullptr;
+    lv_obj_t *src_lbl_ = nullptr;
+    int last_source_ = 0;
     lv_obj_t *pause_lbl_ = nullptr;
     lv_obj_t *mode_img_ = nullptr;
     bool last_random_mode_ = false;
     bool mode_inited_ = false;
     // Single top status slot: newest event overwrites previous one; auto-clears after 2s.
-    enum class TopStatus { kNone, kVol, kMode, kPause };
+    enum class TopStatus { kNone, kVol, kMode, kPause, kSource };
     TopStatus top_status_ = TopStatus::kNone;
     bool toast_random_ = false;
     bool toast_pause_ = false;
