@@ -26,6 +26,7 @@ __pycache__/
 tools/pyinstaller_build/
 tools/icon_build/
 tools/*.exe
+/tools/flash_web/
 
 # IDE / OS
 .vscode/

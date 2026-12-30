@@ -84,4 +84,46 @@
 - 脚本：`scripts/`（原 USB 选择器安装/恢复脚本，已改为引用 `backup/` 下的归档镜像）
 - 备份：`backup/`（`original_boot_ptable.bin`、`last_orig_control.bin` 128KB 控制区、`orig_factory_app.bin`、`orig_ota0_4mb.bin`，以及归档的 `usb_hook_bootloader.bin`、`usb_mode_tool.bin`、`partition_table.bin`）
 - 原理图：`docs/ESP32-S3-Touch-LCD-1.54-Schematic.pdf`
+- 临时网页烧录台：`tools/flash_web/`（公网 Web Serial 烧录页、SCF 函数包、本机局域网/localhost 启动器与 `verify_web.py` 回归，部署与下线细节见第 10 节）
 - 微雪官方参考工程缓存（若临时目录被清理可重新浅克隆 `https://github.com/waveshareteam/ESP32-S3-Touch-LCD-1.54`）：BSP 源码在其 `06_esp-brookesia/components/esp32_s3_touch_lcd_1_54/` 下；官方 TF 卡示例在 `Firmware/sdcard/`。
+
+## 10. 公网临时网页烧录台（Web Serial 在线刷 QQ Fav 固件）
+- **用途与当前状态（2026-12-28）**：为「开发板不在身边、在另一台电脑远程刷机」搭的临时公网烧录网页（UI 按 frontend-design 工业工位台风格编写）。**当前公网链接（含 96 位随机密钥路径）**：
+  `https://ss2.wzyjc.cn/REDACTED_SECRET_PATH/index.html`
+  - **安全红线**：固件 `desktop_power.bin` 内嵌个人兜底 QQ Cookie 与云端读 Token，**该链接只能私下发给本人，禁止发公开群/论坛**（**已脱敏**：仓库为公开仓，本文件不写真密钥；实际 `secret_path` 以本地未跟踪文件 `tools/flash_web/live_deploy.json` 的 `secret_path` 字段为准，推公网前保持 `REDACTED_SECRET_PATH` 占位）。用户用完说「下线烧录页」后按本节末尾步骤彻底拆除。
+  - 验证状态：公网页 HTTPS 证书、Web Serial 可用性、固件 SHA-256 一致性、篡改固件前置拦截均已实测通过；真机端到端 USB 烧录由用户在另一台电脑实测中（已能选串口并读到芯片，agent 未直接目击完整刷完）。
+
+- **部署架构（用腾讯云 `tccli` / `tencentcloud` SDK 部署）**：
+  - **计算层**：CloudBase Web 云函数 `qqfav-flash-web`（环境 `yc-d6gh2jlwd56a5e0b7`，地域 `ap-shanghai`；`Type="HTTP"`、`Runtime="Nodejs20.19"`、`Stamp="MINI_QCBASE"`、`Role="TCB_QcsRole"`、`MemorySize=256`、`Timeout=30`、`InstallDependency="TRUE"`）。函数代码是原生 `http.createServer` 监听 `process.env.PORT || 9000`（源在 `tools/flash_web/scf_pkg/index.js`）。
+  - **访问层**：挂在已有有效证书自定义域名 **`ss2.wzyjc.cn`**（CloudBase HTTP 自定义域名，已有证书 `CertId=cPLaGuul`，`Protocol=HTTP_TO_HTTPS`）的**独立随机密钥路由** `/REDACTED_SECRET_PATH` 指向 `WEB_SCF` `qqfav-flash-web`（`EnablePathTransmission=true`）。函数环境变量 `FLASH_PATH_SECRET` **必须与路由路径完全一致**（改路由路径必须同步 `UpdateFunctionConfiguration` 改这个环境变量，否则函数自身返回 404 `NOT_FOUND`），函数内部再按该前缀二次鉴权。
+  - **与生产共存验证**：`ss2.wzyjc.cn` 原 `/`、`/admin`、`/api`、`/client` 四条路由保持不动，加路由后已实测 `/` 和 `/admin` 页面 SHA-256 与加前一致；默认域名 `yc-d6gh2jlwd56a5e0b7-1257727321.ap-shanghai.app.tcloudbase.com` 上的 `/qq-cookie` 路由独立未动（曾加过的默认域名 `/qqfav-flash` 临时路由已删除）。
+
+- **腾讯云 CLI / SDK 踩坑结论（复刻或维护必读）**：
+  1. **Web 函数压缩包必须包含 `scf_bootstrap` 启动脚本**（bash 脚本：进入脚本目录、`export PORT=9000`、`exec node index.js`），`ZipInfo` 权限 `external_attr` 设 `(0o100755)<<16`、`create_system=3`（参照 `scripts/deploy_cookie_cloud.py` 的 `make_zip_b64`）。缺了报 `ResourceNotFound.BootstrapFile` 导致 `CreateFailed`。`wait_active` 判失败要匹配 `"Failed" in str(status)`（实际失败状态名是 `CreateFailed` 不是 `Failed`）。
+  2. **路由增删接口行为差异大**：**新增路由用 `CreateHTTPServiceRoute`**，`Domain` 对象里 `Routes` 只放**新那一条**即可，原有路由保留。**不要用 `ModifyHTTPServiceRoute` 新增路由**（实测不会把新路径加进去，且盲传 `Routes` 有覆盖既有路由的风险）。`Domain.Protocol` 为 `HTTP_TO_HTTPS` 时，请求里**必须带现有 `CertId`**（否则报 `protocol HTTP_TO_HTTPS requires HTTPS certificate`）。**删除路由用 `DeleteHTTPServiceRoute`**，参数 `EnvId`、`Domain="ss2.wzyjc.cn"`、`Paths=["具体路径"]`；**`Paths` 必须精确指定非空列表，留空会删掉整个域名的全部路由！** SDK 偶发 `ClientNetworkError` / SSL EOF 时加最多 5 次重试即可。
+  3. **腾讯云默认域名全部强制 `Content-Disposition: attachment`**：COS 默认域名（签名 URL 带 `response-content-disposition=inline` 参数也照样被覆盖）、CloudBase 静态托管默认域名、CloudBase HTTP 默认域名（`server: tcbgw`）全部强制下载 HTML；且 `tcbgw` 默认域名明确禁止自定义响应头（报 `default domain ... does not support custom header settings`）。**自定义域名（如 `ss2.wzyjc.cn`）不强制 attachment**。
+  4. **本账号其他公网路线实测卡点（避免重走死路）**：
+     - 传统 API 网关（`tccli apigateway`）：`CreateService` 报 `FailedOperation.LimitingResourceCreated`（产品已停止售卖新建资源）。`tccli` 里 API 网关服务名是 `apigateway` 不是 `apigw`，参数帮助用 `tccli apigateway Action help` 查看。
+     - CloudBase 自定义域名配额：HTTP 服务自定义域名配额为 **1**，已被 `ss2.wzyjc.cn` 占满（`LimitExceeded.HTTPServiceDomain`）；静态托管 `CreateHostingDomain` 已废弃（报错提示改走 HTTP 访问服务绑定域名）。
+     - 自建临时 COS 自定义域名（`qf-xxx.wzyjc.cn`）：`put_bucket_domain` 后根 `<Status>` 长期卡在 `1`（HTTP 报 `UserCnameInvalid`、HTTPS 仍是默认证书）；同名 CNAME+TXT 下 `doh.pub` 对 TXT 查询会受 CNAME 链与 600s TTL 缓存影响。若后续再走 SSL `DeployCertificateInstance` 绑 COS，**`SslClient` 客户端 Region 必须传桶所在地域 `ap-shanghai` 并带 `IsCache: 0`**（传默认 `ap-guangzhou` 会报 `CertificateDeployInstanceEmpty`）。实验临时桶/DNS/证书均已清理。
+     - 部署脚本较长时避免整段 PowerShell 内嵌超长 here-string（会被本地安全策略拦截），先写 `.py` 文件再执行。
+
+- **前端 / `esptool-js` 踩坑与刷写不变量**：
+  - 使用本地 **`tools/flash_web/esptool-js.js`**（npm `esptool-js@0.8.1` 的 `bundle.js` 拷贝，pako 与 stub 全内联，无外网 CDN）。该包导出的 `WebUSBSerialPort` **仅支持 CH340 串口芯片**，不适用于 ESP32-S3 原生 USB。
+  - **串口选择必须零过滤**：调用 `navigator.serial.requestPort()`（与微雪 Hub 一致——实测微雪传的就是 `opts=None`）。**严禁加 `usbVendorId/usbProductId` 硬过滤**：PID 非 `0x1001` 的串口会被 Chrome 弹窗隐藏成空列表，用户取消后报 `No port selected by the user`。代码已将 `NotFoundError` 单独处理为「已取消选择串口」提示，不弹红框。
+  - **芯片型号判断**：`loader.main("default_reset")` 返回描述字符串（如 `ESP32-S3 (QFN56) (revision v0.2)`），**不要与 `"ESP32-S3"` 死等**；用 `(loader.chip && loader.chip.CHIP_NAME) === "ESP32-S3"` 或 `chipName.startsWith("ESP32-S3")` 判断。
+  - **刷写参数固定**：`writeFlash({ fileArray: [{ data: bytes, address: 0x20000 }], flashMode: "dio", flashFreq: "80m", flashSize: "16MB", eraseAll: false, compress: true, reportProgress })`。`writeFlash` 内建 `flash_md5sum` 回读校验（不一致自动抛错）。**`fileArray` 只允许 `0x20000` 一项，禁止写 bootloader/分区表/otadata/nvs/ota_0/assets/usb_tool，禁止 `eraseFlash()` 或 `eraseAll:true`**。写入前校验镜像 `0xE9` 头、长度 `<= 0x650000` 与 `EXPECTED.sha256`。
+  - **刷后收尾**：直接 `await loader.chip.watchdogReset(loader)`（与命令行 `--after watchdog_reset` 同一套 RTC WDT 机制）。**不要调 `loader.after("hard_reset")`**；`esptool-js` 的 `after()` **没有 `watchdog_reset` 枚举分支**，传 `"watchdog_reset"` 会走 default 停在 bootloader。
+  - **安全上下文与 CSP**：Web Serial 只在有效 HTTPS 或 `localhost`/`127.0.0.1` 可用（局域网 `http://IP` 下 `navigator.serial` 为 `undefined`）。`ss2.wzyjc.cn` 域级带 CSP `script-src 'self'`（禁内联脚本与 `eval`），所以脚本放在**外链 `flasher.js`**（`index.html` 只引 `<script type="module" src="./flasher.js"></script>`）；Playwright 测试不要用字符串型 `wait_for_function`（会被 `eval` CSP 拦），用 `page.evaluate` + Python `time.sleep` 循环，`goto` 用 `wait_until="load"`（不用 `networkidle`）。
+  - 页面提示进 ROM 下载模式的按键是 **`BOOT`（GPIO0）** 冷上电；`+`（GPIO4）在本板只触发 `usb_tool` 选择器。
+
+- **文件索引与本机备用路线（`tools/flash_web/`）**：
+  - 源文件：`index.html`、`flasher.js`、`esptool-js.js`、`manifest.json`、`desktop_power.bin`；函数打包目录：`scf_pkg/`；当前线上部署记录：`live_deploy.json`（`url`、`secret_path`）。
+  - **更新固件后必须三处同步**：换新的 `desktop_power.bin` 时，除替换该 bin 外，必须同步更新 **`manifest.json`** 和 **`flasher.js` 顶部 `EXPECTED` 里的 `size`、`size_hex`、`sha256`**（页面用 `EXPECTED.sha256` 做 WebCrypto 严格校验，不同步会在第 1 步被拦截）。再同步到 `scf_pkg/` 打包 zip（含 `scf_bootstrap`）调 `UpdateFunctionCode` 并轮询到 `Active`（URL 不变，用户 Ctrl+F5 刷新）。
+  - 本地回归：`python tools/flash_web/verify_web.py`（静态红线断言、LAN 服务、Playwright 篡改拦截、exe 字节一致性）。测试 exe 结束必须用 `taskkill /F /T /PID <pid>` 杀整棵进程树（PyInstaller onefile 双层引导会留子进程锁 exe）。
+  - 本机局域网备用（仅同局域网）：`serve_lan.py` 提供 HTTPS `https://192.168.110.223:8769/`（自签名证书 `cert.pem` / `key.pem`，`key.pem` 已做 404 拦截严禁外发）和 HTTP `http://192.168.110.223:8770/`（仅下载与跳 HTTPS）。后台常驻用 `Invoke-CimMethod Win32_Process Create` 启动。单文件 `localhost` 启动器 `pkg/QQFav-Flasher-Launcher.exe` 与离线包 `pkg/QQFav-Flasher-Web.zip`（源码 `launcher.py`）拷到目标电脑双击可起 `127.0.0.1` 安全上下文服务。
+
+- **下线步骤（用户说「下线烧录页」时完整执行）**：
+  1. TCB `DeleteHTTPServiceRoute`（region `ap-shanghai`）：`EnvId="yc-d6gh2jlwd56a5e0b7"`，`Domain="ss2.wzyjc.cn"`，`Paths=["/REDACTED_SECRET_PATH"]`。
+  2. SCF `DeleteFunction`（region `ap-shanghai`）：`FunctionName="qqfav-flash-web"`，`Namespace="yc-d6gh2jlwd56a5e0b7"`。
+  3. 复核 `DescribeHTTPServiceRoute`：`ss2.wzyjc.cn` 只剩 `/`、`/admin`、`/api`、`/client` 且原页面哈希未变，默认域名只剩 `/qq-cookie`；按需停止本机 `serve_lan.py` 后台进程。
