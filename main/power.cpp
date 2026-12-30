@@ -3,6 +3,7 @@
 #include "usb_msc_ctrl.hpp"
 #include "music_cast_ctrl.hpp"
 #include "app_support.hpp"
+#include "esp_lv_adapter.h"
 #include "settings_service.h"
 #include "esp_check.h"
 #include "esp_timer.h"
@@ -19,6 +20,7 @@ constexpr gpio_num_t PWR = GPIO_NUM_5, PLUS = GPIO_NUM_4, BOOT = GPIO_NUM_0;
 std::atomic<bool> touched{false}, online{false}, disconnected{false}, scan_done{false};
 std::atomic<bool> music_pwr_intercept{false}, music_pwr_short{false};
 std::atomic<bool> boot_open_qq{false};
+lv_indev_t *touch_dev = nullptr;
 bool saved_ap = false, radio_ready = false, running = false;
 int64_t retry_at = 0;
 int64_t now_ms() { return esp_timer_get_time() / 1000; }
@@ -110,11 +112,40 @@ void service_wifi()
     }
 }
 
+// Called without the LVGL lock; LVGL must be running (not paused) or safely parked.
+bool set_touch_enabled(bool enabled)
+{
+    if (bsp_display_lock(1000) != ESP_OK) {
+        ESP_LOGE(TAG, "LVGL lock failed for touch toggle");
+        return false;
+    }
+    if (touch_dev) {
+        lv_indev_enable(touch_dev, enabled);
+        lv_indev_reset(touch_dev, nullptr);
+    }
+    bsp_display_unlock();
+    return true;
+}
+
 bool enter_standby(int *saved_brightness)
 {
     const int brightness = bsp_display_brightness_get();
-    if (brightness <= 0 || bsp_display_backlight_off() != ESP_OK) {
+    if (brightness <= 0) {
         ESP_LOGE(TAG, "Backlight off failed");
+        return false;
+    }
+    if (esp_lv_adapter_pause(1000) != ESP_OK) {
+        ESP_LOGE(TAG, "LVGL pause failed, abort standby");
+        return false;
+    }
+    if (!set_touch_enabled(false)) {
+        esp_lv_adapter_resume();
+        return false;
+    }
+    if (bsp_display_backlight_off() != ESP_OK) {
+        ESP_LOGE(TAG, "Backlight off failed");
+        esp_lv_adapter_resume();
+        set_touch_enabled(true);
         return false;
     }
     settings_cancel_scan();
@@ -122,6 +153,8 @@ bool enter_standby(int *saved_brightness)
         auto err = esp_wifi_stop();
         ESP_LOGI(TAG, "WiFi stop: %s", esp_err_to_name(err));
         if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED) {
+            esp_lv_adapter_resume();
+            set_touch_enabled(true);
             ESP_ERROR_CHECK_WITHOUT_ABORT(bsp_display_brightness_set(brightness));
             ESP_LOGE(TAG, "Standby cancelled: radio not stopped");
             return false;
@@ -129,14 +162,16 @@ bool enter_standby(int *saved_brightness)
         running = false;
     }
     online = false;
-    /* Pure backlight+WiFi standby: keep LVGL running so UI state never stalls. */
+    /* Backlight + WiFi + LVGL worker + touch input all suspended until PWR/BOOT wake. */
     *saved_brightness = brightness;
-    ESP_LOGI(TAG, "Standby on: screen dark, WiFi off, CPU running");
+    ESP_LOGI(TAG, "Standby on: screen dark, LVGL paused, touch off, WiFi off");
     return true;
 }
 
 void exit_standby(int saved_brightness)
 {
+    esp_lv_adapter_resume();
+    set_touch_enabled(true);
     ESP_ERROR_CHECK_WITHOUT_ABORT(bsp_display_brightness_set(saved_brightness));
     ESP_LOGI(TAG, "Standby off: brightness=%d%%", bsp_display_brightness_get());
     disconnected = scan_done = false;
@@ -260,6 +295,7 @@ bool consume_boot_open_qq()
 // Registered while app_main holds the LVGL lock. The GUI only publishes activity.
 void watch_touch(lv_indev_t *touch)
 {
+    touch_dev = touch;
     lv_indev_add_event_cb(touch, [](lv_event_t *e) {
         auto code = lv_event_get_code(e);
         if (code == LV_EVENT_PRESSED || code == LV_EVENT_RELEASED) touched = true;

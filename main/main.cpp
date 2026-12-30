@@ -113,6 +113,19 @@ static bool battery_read(int &battery_mv, bool &charging)
     return true;
 }
 
+int qq_battery_percent()
+{
+    int mv = 0;
+    bool charging = false;
+    if (battery_read(mv, charging)) return battery_percent_from_mv(mv);
+    return battery_filtered_mv ? battery_percent_from_mv(battery_filtered_mv) : -1;
+}
+
+bool qq_battery_charging()
+{
+    return gpio_get_level(GPIO_NUM_3) == 0;
+}
+
 static void battery_refresh_phone(Phone *phone)
 {
     int mv = 0;

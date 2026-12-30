@@ -29,6 +29,8 @@ std::string load_saved_cookie();
 bool save_cookie(const std::string &cookie);
 bool save_pref_u8(const char *key, uint8_t val);
 bool load_pref_u8(const char *key, uint8_t *out_val);
+bool save_str(const char *key, const std::string &val);
+std::string load_str(const char *key);
 
 // Blocking QR login loop on caller task. Uses stop_flag to abort promptly.
 // verify() must return true only when the candidate cookie works with musicu API.

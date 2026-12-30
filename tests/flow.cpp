@@ -104,6 +104,13 @@ void *lv_timer_get_user_data(int *t){return t;}
 struct lv_point_t { int x, y; };
 void *lv_event_get_user_data(lv_event_t*){return nullptr;}
 void lv_indev_get_point(lv_indev_t*, lv_point_t *p){p->x=0;p->y=0;}
+bool lvgl_paused=false, touch_enabled=true;
+int bsp_display_lock(int32_t){return 0;}
+void bsp_display_unlock(){}
+int esp_lv_adapter_pause(int32_t){lvgl_paused=true; calls+="pause "; return 0;}
+int esp_lv_adapter_resume(){lvgl_paused=false; calls+="resume "; return 0;}
+void lv_indev_reset(lv_indev_t*, int*){calls+="reset "; }
+void lv_indev_enable(lv_indev_t*, bool en){touch_enabled=en; calls += en ? "touch_on " : "touch_off "; }
 #include "power.cpp"
 int esp_light_sleep_start(){
     assert(!running && !light);
@@ -123,13 +130,17 @@ int main(){
     ssid_len=4; assert(init_wifi()==0); radio_ready=true;
     service_wifi(); assert(calls=="start connect ");
     calls.clear(); int saved_b=0;
+    lv_indev_t fake_tp = 1; watch_touch(&fake_tp);
     assert(enter_standby(&saved_b) && light==0 && running==false && saved_b==37);
-    assert(calls=="off cancel stop " && light==0); // MUST NOT restart WiFi in the same or later loop
+    assert(lvgl_paused && !touch_enabled); // LVGL and touch must be closed during standby
+    assert(calls=="pause touch_off reset off cancel stop " && light==0);
     calls.clear(); exit_standby(37);
-    assert(calls=="restore start connect " && light==37 && running);
+    assert(!lvgl_paused && touch_enabled);
+    assert(calls=="resume touch_on reset restore start connect " && light==37 && running);
     calls.clear(); stop_error=99;
     assert(!enter_standby(&saved_b) && light==37 && running);
-    assert(calls=="off cancel stop restore ");
+    assert(!lvgl_paused && touch_enabled); // aborted standby must roll back LVGL + touch
+    assert(calls=="pause touch_off reset off cancel stop resume touch_on reset restore ");
     stop_error=0; calls.clear();
     saved_ap=true; calls.clear();net_event(nullptr,WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,nullptr);
     service_wifi(); clock_us=4999000; service_wifi(); assert(calls.empty());

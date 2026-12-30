@@ -19,3 +19,6 @@ constexpr int battery_percent_from_mv(int mv)
     return 100;
 }
 
+// Shared battery percent reader implemented in main.cpp (reuses calibrated ADC/filter).
+int qq_battery_percent();
+bool qq_battery_charging();

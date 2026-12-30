@@ -370,4 +370,126 @@ inline std::string extract_code(const std::string &url, const std::string &body)
     return "";
 }
 
+
+// Decode XML entities (named + numeric) for UPnP SOAP fields and embedded DIDL XML.
+inline std::string xml_unescape(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size());
+    auto hexv = [](char h) -> int {
+        if (h >= '0' && h <= '9') return h - '0';
+        if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+        if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+        return -1;
+    };
+    auto put_utf8 = [&](unsigned cp) {
+        if (cp < 0x80) out += static_cast<char>(cp);
+        else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+        else { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '&') {
+            size_t semi = in.find(';', i + 1);
+            if (semi != std::string::npos && semi - i <= 10) {
+                std::string ent = in.substr(i + 1, semi - i - 1);
+                if (ent == "amp") { out += '&'; i = semi; continue; }
+                if (ent == "lt") { out += '<'; i = semi; continue; }
+                if (ent == "gt") { out += '>'; i = semi; continue; }
+                if (ent == "quot") { out += '"'; i = semi; continue; }
+                if (ent == "apos") { out += '\''; i = semi; continue; }
+                if (ent.size() > 1 && ent[0] == '#') {
+                    unsigned cp = 0;
+                    bool ok = true;
+                    if (ent[1] == 'x' || ent[1] == 'X') {
+                        for (size_t k = 2; k < ent.size(); ++k) { int v = hexv(ent[k]); if (v < 0) { ok = false; break; } cp = (cp << 4) | static_cast<unsigned>(v); }
+                    } else {
+                        for (size_t k = 1; k < ent.size(); ++k) { char c = ent[k]; if (c < '0' || c > '9') { ok = false; break; } cp = cp * 10 + static_cast<unsigned>(c - '0'); }
+                    }
+                    if (ok && cp > 0 && cp < 0x10000) { put_utf8(cp); i = semi; continue; }
+                }
+            }
+        }
+        out += in[i];
+    }
+    return out;
+}
+
+// Extract inner text of an exact tag name (<tag> or <tag attr="...">), avoiding prefix collisions.
+inline std::string xml_tag_text(const std::string &xml, const std::string &tag)
+{
+    std::string open = "<" + tag;
+    size_t pos = 0;
+    while ((pos = xml.find(open, pos)) != std::string::npos) {
+        size_t after = pos + open.size();
+        if (after < xml.size() && (xml[after] == '>' || std::isspace(static_cast<unsigned char>(xml[after])))) {
+            size_t gt = xml.find('>', after);
+            if (gt == std::string::npos) return "";
+            if (gt > pos && xml[gt - 1] == '/') { pos = gt + 1; continue; }
+            std::string close = "</" + tag + ">";
+            size_t cpos = xml.find(close, gt + 1);
+            if (cpos == std::string::npos) return "";
+            return xml.substr(gt + 1, cpos - (gt + 1));
+        }
+        pos = after;
+    }
+    return "";
+}
+
+struct TrackDidlInfo {
+    std::string title, artist, res;
+};
+
+// raw_meta is TrackMetaData (XML-escaped DIDL). Unescape to DIDL then pull dc:title / creator / res.
+inline TrackDidlInfo parse_didl_meta(const std::string &raw_meta)
+{
+    TrackDidlInfo info;
+    if (raw_meta.empty()) return info;
+    std::string d = xml_unescape(raw_meta);
+    if (d.find('<') == std::string::npos) d = xml_unescape(d);
+    info.title = xml_unescape(xml_tag_text(d, "dc:title"));
+    if (info.title.empty()) info.title = xml_unescape(xml_tag_text(d, "title"));
+    info.artist = xml_unescape(xml_tag_text(d, "dc:creator"));
+    if (info.artist.empty()) info.artist = xml_unescape(xml_tag_text(d, "upnp:artist"));
+    if (info.artist.empty()) info.artist = xml_unescape(xml_tag_text(d, "creator"));
+    info.res = xml_unescape(xml_tag_text(d, "res"));
+    return info;
+}
+
+// Filename portion of a URL (after last '/', before '?' or '#').
+inline std::string url_stem(const std::string &url)
+{
+    size_t slash = url.rfind('/');
+    size_t start = slash == std::string::npos ? 0 : slash + 1;
+    size_t end = url.find_first_of("?#", start);
+    return url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+// Persisted per-track fingerprint: stem|title|artist (updated only on track change).
+inline std::string make_track_sig(const std::string &url, const std::string &title, const std::string &artist)
+{
+    return url_stem(url) + "|" + title + "|" + artist;
+}
+
+inline bool split_track_sig(const std::string &sig, std::string &stem, std::string &title, std::string &artist)
+{
+    size_t a = sig.find('|');
+    if (a == std::string::npos) return false;
+    size_t b = sig.find('|', a + 1);
+    if (b == std::string::npos) { title = sig.substr(a + 1); artist.clear(); stem = sig.substr(0, a); return !title.empty() || !stem.empty(); }
+    stem = sig.substr(0, a);
+    title = sig.substr(a + 1, b - a - 1);
+    artist = sig.substr(b + 1);
+    return !stem.empty() || !title.empty();
+}
+
+inline bool track_sig_matches(const std::string &sig, const std::string &track_uri,
+                              const std::string &speaker_res, const std::string &speaker_title)
+{
+    std::string stem, title, artist;
+    if (!split_track_sig(sig, stem, title, artist)) return false;
+    if (!stem.empty() && (track_uri.find(stem) != std::string::npos || speaker_res.find(stem) != std::string::npos)) return true;
+    if (!title.empty() && speaker_title == title) return true;
+    return false;
+}
+
 } // namespace qq_qr

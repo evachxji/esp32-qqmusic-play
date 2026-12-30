@@ -31,7 +31,7 @@ constexpr AppLauncherData STYLESHEET_240_240_DARK_APP_LAUNCHER_DATA = {
     },
     .table = {
         .default_num = 2,
-        .size = gui::StyleSize::RECT_PERCENT(80, 70),
+        .size = gui::StyleSize::RECT_PERCENT(100, 70),
     },
     .indicator = {
         .main_size = gui::StyleSize::RECT_W_PERCENT(100, 20),

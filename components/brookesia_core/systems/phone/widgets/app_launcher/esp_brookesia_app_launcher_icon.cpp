@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "esp_brookesia_systems_internal.h"
+#include "esp_log.h"
 #if !ESP_BROOKESIA_PHONE_APP_LAUNCHER_ENABLE_DEBUG_LOG
 #   define ESP_BROOKESIA_UTILS_DISABLE_DEBUG_LOG
 #endif
@@ -22,10 +23,13 @@ AppLauncherIcon::AppLauncherIcon(base::Context &core, const Info &info, const Da
     _flags{},
     _image_default_zoom(LV_SCALE_NONE),
     _image_press_zoom(LV_SCALE_NONE),
+    _press_start_x(0),
+    _press_start_y(0),
     _main_obj(nullptr),
     _icon_main_obj(nullptr),
     _icon_image_obj(nullptr),
-    _name_label(nullptr)
+    _name_label(nullptr),
+    _hit_obj(nullptr)
 {
 }
 
@@ -43,9 +47,13 @@ bool AppLauncherIcon::begin(lv_obj_t *parent)
     gui::LvObjSharedPtr icon_main_obj = nullptr;
     gui::LvObjSharedPtr icon_image_obj = nullptr;
     gui::LvObjSharedPtr name_label = nullptr;
+    gui::LvObjSharedPtr hit_obj = nullptr;
+    uint32_t slot_index = 0;
 
     ESP_UTILS_LOGD("Begin(%d: @0x%p)", _info.id, this);
     ESP_UTILS_CHECK_NULL_RETURN(parent, false, "Invalid parent object");
+    /* Each icon adds 2 children to page_obj: main_obj and hit_obj. */
+    slot_index = lv_obj_get_child_count(parent) / 2;
     ESP_UTILS_CHECK_NULL_RETURN(_info.name, false, "Invalid name");
     ESP_UTILS_CHECK_NULL_RETURN(_info.image.resource, false, "Invalid image resource");
     ESP_UTILS_CHECK_FALSE_RETURN(!checkInitialized(), false, "Initialized");
@@ -63,6 +71,8 @@ bool AppLauncherIcon::begin(lv_obj_t *parent)
     // Name
     name_label = ESP_BROOKESIA_LV_OBJ(label, main_obj.get());
     ESP_UTILS_CHECK_NULL_RETURN(name_label, false, "Create name_label failed");
+    hit_obj = ESP_BROOKESIA_LV_OBJ(obj, parent);
+    ESP_UTILS_CHECK_NULL_RETURN(hit_obj, false, "Create hit_obj failed");
 
     /* Setup objects style */
     // Main
@@ -83,21 +93,42 @@ bool AppLauncherIcon::begin(lv_obj_t *parent)
     lv_obj_set_style_img_recolor_opa(icon_image_obj.get(), _info.image.recolor.opacity, 0);
     // lv_obj_set_size(icon_image_obj.get(), LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_image_set_inner_align(icon_image_obj.get(), LV_IMAGE_ALIGN_CENTER);
-    lv_obj_add_flag(icon_image_obj.get(), LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_clear_flag(icon_image_obj.get(), LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(icon_image_obj.get(), LV_OBJ_FLAG_PRESS_LOCK);
-    lv_obj_add_event_cb(icon_image_obj.get(), onIconTouchEventCallback, LV_EVENT_PRESSED, this);
-    lv_obj_add_event_cb(icon_image_obj.get(), onIconTouchEventCallback, LV_EVENT_PRESS_LOST, this);
-    lv_obj_add_event_cb(icon_image_obj.get(), onIconTouchEventCallback, LV_EVENT_RELEASED, this);
-    lv_obj_add_event_cb(icon_image_obj.get(), onIconTouchEventCallback, LV_EVENT_CLICKED, this);
     // Name
     lv_obj_add_style(name_label.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
     lv_label_set_text_static(name_label.get(), _info.name);
+    // Transparent half-screen hit zone (includes icon, label and surrounding margin)
+    lv_obj_remove_style_all(hit_obj.get());
+    lv_obj_add_flag(hit_obj.get(), LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_PRESS_LOCK | LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_clear_flag(hit_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_update_layout(parent);
+    const int32_t zone_w = lv_obj_get_width(parent) / 2;
+    const int32_t zone_h = lv_obj_get_height(parent);
+    lv_area_t parent_area = {}, content_area = {};
+    lv_obj_get_coords(parent, &parent_area);
+    lv_obj_get_content_coords(parent, &content_area);
+    const int32_t zone_x = (int32_t)(slot_index % 2) * zone_w - (content_area.x1 - parent_area.x1);
+    const int32_t zone_y = -(content_area.y1 - parent_area.y1);
+    lv_obj_set_size(hit_obj.get(), zone_w, zone_h);
+    lv_obj_set_pos(hit_obj.get(), zone_x, zone_y);
+    lv_obj_update_layout(hit_obj.get());
+    lv_area_t hit_area = {};
+    lv_obj_get_coords(hit_obj.get(), &hit_area);
+    ESP_LOGI("launcher_hit", "'%s' id=%d slot=%u hit=(%ld,%ld)-(%ld,%ld)", _info.name, _info.id, (unsigned)slot_index,
+             (long)hit_area.x1, (long)hit_area.y1, (long)hit_area.x2, (long)hit_area.y2);
+    lv_obj_add_event_cb(hit_obj.get(), onIconTouchEventCallback, LV_EVENT_PRESSED, this);
+    lv_obj_add_event_cb(hit_obj.get(), onIconTouchEventCallback, LV_EVENT_PRESSING, this);
+    lv_obj_add_event_cb(hit_obj.get(), onIconTouchEventCallback, LV_EVENT_PRESS_LOST, this);
+    lv_obj_add_event_cb(hit_obj.get(), onIconTouchEventCallback, LV_EVENT_RELEASED, this);
+    lv_obj_add_event_cb(hit_obj.get(), onIconTouchEventCallback, LV_EVENT_CLICKED, this);
 
     /* Save objects */
     _main_obj = main_obj;
     _icon_main_obj = icon_main_obj;
     _icon_image_obj = icon_image_obj;
     _name_label = name_label;
+    _hit_obj = hit_obj;
 
     /* Update style */
     ESP_UTILS_CHECK_FALSE_GOTO(updateByNewData(), err, "Update object style failed");
@@ -118,6 +149,7 @@ bool AppLauncherIcon::del(void)
         return true;
     }
 
+    _hit_obj.reset();
     _main_obj.reset();
     _icon_main_obj.reset();
     _icon_image_obj.reset();
@@ -132,9 +164,9 @@ bool AppLauncherIcon::toggleClickable(bool clickable)
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Icon is not initialized");
 
     if (clickable) {
-        lv_obj_add_flag(_icon_image_obj.get(), LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(_hit_obj.get(), LV_OBJ_FLAG_CLICKABLE);
     } else {
-        lv_obj_clear_flag(_icon_image_obj.get(), LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(_hit_obj.get(), LV_OBJ_FLAG_CLICKABLE);
     }
     _flags.is_click_disable = !clickable;
 
@@ -201,21 +233,30 @@ void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
 
     icon = (AppLauncherIcon *)lv_event_get_user_data(event);
     event_code = lv_event_get_code(event);
-    icon_image_obj = (lv_obj_t *)lv_event_get_current_target(event);
     ESP_UTILS_CHECK_NULL_EXIT(icon, "Invalid icon");
+    icon_image_obj = icon->_icon_image_obj.get();
     ESP_UTILS_CHECK_NULL_EXIT(icon_image_obj, "Invalid icon image");
 
     switch (event_code) {
     case LV_EVENT_CLICKED:
         ESP_UTILS_LOGD("Clicked");
-        if (icon->_flags.is_pressed_losted || icon->_flags.is_click_disable) {
+        if (icon->_flags.is_pressed_losted || icon->_flags.is_click_disable || icon->_flags.is_dragged) {
             break;
         }
         app_event_data.id = icon->_info.id;
         ESP_UTILS_CHECK_FALSE_EXIT(icon->_system_context.sendAppEvent(&app_event_data), "Send app event failed");
         break;
-    case LV_EVENT_PRESSED:
+    case LV_EVENT_PRESSED: {
         ESP_UTILS_LOGD("Pressed");
+        icon->_flags.is_dragged = false;
+        icon->_flags.is_pressed_losted = false;
+        lv_indev_t *indev = lv_indev_active();
+        lv_point_t point = {};
+        if (indev) {
+            lv_indev_get_point(indev, &point);
+            icon->_press_start_x = point.x;
+            icon->_press_start_y = point.y;
+        }
         if (icon->_flags.is_click_disable) {
             break;
         }
@@ -223,8 +264,21 @@ void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
         lv_image_set_scale(icon_image_obj, icon->_image_press_zoom);
         lv_obj_set_size(icon_image_obj, icon->_data.image.press_size.width, icon->_data.image.press_size.height);
         lv_obj_refr_size(icon_image_obj);
-        icon->_flags.is_pressed_losted = false;
         break;
+    }
+    case LV_EVENT_PRESSING: {
+        lv_indev_t *indev = lv_indev_active();
+        lv_point_t point = {};
+        if (indev) {
+            lv_indev_get_point(indev, &point);
+            const int32_t dx = point.x - icon->_press_start_x;
+            const int32_t dy = point.y - icon->_press_start_y;
+            if (dx > 10 || dx < -10 || dy > 10 || dy < -10) {
+                icon->_flags.is_dragged = true;
+            }
+        }
+        break;
+    }
     case LV_EVENT_PRESS_LOST:
         ESP_UTILS_LOGD("Press lost");
         icon->_flags.is_pressed_losted = true;

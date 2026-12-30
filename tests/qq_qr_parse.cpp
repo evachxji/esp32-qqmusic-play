@@ -111,5 +111,29 @@ int main()
     std::printf("qq_qr_parse tests PASSED (grid n=%d, %zu modules black)\n", n,
                 (size_t)0);
     (void)mh2;
+
+    // XML unescape & DIDL TrackMetaData parsing (nested entity levels)
+    std::string un = xml_unescape("&lt;a&gt;&amp;&quot;&apos;&#65;&#x82F1;");
+    assert(un == std::string("<a>&\"'A") + "\xe8\x8b\xb1");
+    assert(xml_tag_text("<titleX>no</titleX><title>yes</title>", "title") == "yes");
+    std::string raw_meta = "&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Song A &amp;amp; B&lt;/dc:title&gt;"
+                           "&lt;dc:creator&gt;Singer1&lt;/dc:creator&gt;"
+                           "&lt;res&gt;http://ws.example/C400abc.m4a?vkey=1&amp;amp;g=2&lt;/res&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;";
+    TrackDidlInfo di = parse_didl_meta(raw_meta);
+    assert(di.title == "Song A & B");
+    assert(di.artist == "Singer1");
+    assert(di.res == "http://ws.example/C400abc.m4a?vkey=1&g=2");
+
+    // Track ownership fingerprint matching
+    assert(url_stem("http://ws.example/path/M500xyz.mp3?vkey=9") == "M500xyz.mp3");
+    std::string sig = make_track_sig("http://ws.example/M500xyz.mp3?vkey=9", "My Title", "Singer1");
+    assert(track_sig_matches(sig, "http://cdn/M500xyz.mp3?other=1", "", "Other Title"));
+    assert(track_sig_matches(sig, "", "", "My Title"));
+    assert(!track_sig_matches(sig, "http://cdn/OTHER.mp3", "", "Other Title"));
+    std::string st2, tt2, ar2;
+    assert(split_track_sig(sig, st2, tt2, ar2));
+    assert(st2 == "M500xyz.mp3" && tt2 == "My Title" && ar2 == "Singer1");
+
+    std::printf("ownership & DIDL pure tests PASSED\n");
     return 0;
 }

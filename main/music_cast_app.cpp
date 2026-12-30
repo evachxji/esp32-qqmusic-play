@@ -3,6 +3,8 @@
 #include "music_cast_parse.hpp"
 #include "music_cast_util.hpp"
 #include "music_cast_icons.h"
+#include "battery_level.hpp"
+#include "systems/phone/assets/esp_brookesia_phone_assets.h"
 #include "power.hpp"
 
 #include <cstdio>
@@ -100,6 +102,13 @@ bool MusicCastApp::run()
 
     status_label_ = make_label(root_, "", 2, 11, 112, &lv_font_qq_cjk_16, 0xffffff);
     lv_label_set_long_mode(status_label_, LV_LABEL_LONG_DOT);
+    bat_icon_ = lv_image_create(root_);
+    lv_image_set_src(bat_icon_, &esp_brookesia_image_large_status_bar_battery_level4_36_36);
+    lv_obj_set_style_image_recolor(bat_icon_, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_image_recolor_opa(bat_icon_, LV_OPA_COVER, 0);
+    lv_obj_set_pos(bat_icon_, 14, 2);
+    bat_label_ = make_label(root_, "--%", 54, 12, 62, &lv_font_qq_cjk_16, 0xffffff);
+    lv_obj_set_style_text_align(bat_label_, LV_TEXT_ALIGN_LEFT, 0);
 
     // Song title starts right below volume row (no status row above it when playing)
     title_label_ = make_label(root_, "", 12, 44, 216, &lv_font_qq_cjk_16, 0xffffff);
@@ -379,6 +388,43 @@ void MusicCastApp::poll(lv_timer_t *t)
             lv_obj_add_flag(self->vol_bar_, LV_OBJ_FLAG_HIDDEN);
         }
     }
+    // Battery % shown top-left by default; hidden while top toast/volume slot is active or within 2s of user actions.
+    if (self->bat_label_) {
+        bool bat_vis = !slot_active && (now_ms >= self->bat_hide_until_ms_);
+        if (bat_vis) {
+            if (now_ms >= self->next_bat_read_ms_) {
+                self->next_bat_read_ms_ = now_ms + 3000;
+                int pct = qq_battery_percent();
+                if (pct >= 0) self->last_bat_pct_ = pct;
+            }
+            char btxt[16];
+            if (self->last_bat_pct_ >= 0) std::snprintf(btxt, sizeof(btxt), "%d%%", self->last_bat_pct_);
+            else std::snprintf(btxt, sizeof(btxt), "--%%");
+            if (strcmp(lv_label_get_text(self->bat_label_), btxt) != 0) lv_label_set_text(self->bat_label_, btxt);
+            // Same 5-state icon rule as desktop status bar: charging=4, else (pct-1)/25 -> 0..3.
+            int bstate = 3;
+            if (self->last_bat_pct_ >= 1) {
+                int pc = self->last_bat_pct_ > 100 ? 100 : self->last_bat_pct_;
+                bstate = qq_battery_charging() ? 4 : (pc - 1) / 25;
+            }
+            if (bstate != self->last_bat_state_) {
+                self->last_bat_state_ = bstate;
+                static const lv_image_dsc_t *icons[5] = {
+                    &esp_brookesia_image_large_status_bar_battery_level1_36_36,
+                    &esp_brookesia_image_large_status_bar_battery_level2_36_36,
+                    &esp_brookesia_image_large_status_bar_battery_level3_36_36,
+                    &esp_brookesia_image_large_status_bar_battery_level4_36_36,
+                    &esp_brookesia_image_large_status_bar_battery_charge_36_36,
+                };
+                lv_image_set_src(self->bat_icon_, icons[bstate]);
+            }
+            if (self->bat_icon_) lv_obj_remove_flag(self->bat_icon_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(self->bat_label_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            if (self->bat_icon_) lv_obj_add_flag(self->bat_icon_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(self->bat_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
     if (self->status_label_) {
         const char *txt = "";
         if (slot_active && self->top_status_ == TopStatus::kMode) txt = self->toast_random_ ? "随机播放" : "循环播放";
@@ -391,8 +437,16 @@ void MusicCastApp::poll(lv_timer_t *t)
     }
 }
 
-void MusicCastApp::on_toggle(lv_event_t *) { music_cast::toggle_pause(); }
-void MusicCastApp::on_next(lv_event_t *) { music_cast::next_track(); }
+void MusicCastApp::on_toggle(lv_event_t *)
+{
+    MusicCastApp::requestInstance()->bat_hide_until_ms_ = esp_timer_get_time() / 1000 + 2000;
+    music_cast::toggle_pause();
+}
+void MusicCastApp::on_next(lv_event_t *)
+{
+    MusicCastApp::requestInstance()->bat_hide_until_ms_ = esp_timer_get_time() / 1000 + 2000;
+    music_cast::next_track();
+}
 
 void MusicCastApp::on_exit(lv_event_t *e)
 {
@@ -401,8 +455,16 @@ void MusicCastApp::on_exit(lv_event_t *e)
     if (self) self->notifyCoreClosed();
 }
 
-void MusicCastApp::on_mode(lv_event_t *) { music_cast::toggle_play_mode(); }
-void MusicCastApp::on_source_cycle(lv_event_t *) { music_cast::cycle_source(); }
+void MusicCastApp::on_mode(lv_event_t *)
+{
+    MusicCastApp::requestInstance()->bat_hide_until_ms_ = esp_timer_get_time() / 1000 + 2000;
+    music_cast::toggle_play_mode();
+}
+void MusicCastApp::on_source_cycle(lv_event_t *)
+{
+    MusicCastApp::requestInstance()->bat_hide_until_ms_ = esp_timer_get_time() / 1000 + 2000;
+    music_cast::cycle_source();
+}
 
 bool MusicCastApp::back()
 {
@@ -433,7 +495,8 @@ bool MusicCastApp::close()
     if (timer_) { lv_timer_delete(timer_); timer_ = nullptr; }
     if (root_) { lv_obj_delete(root_); root_ = nullptr; }
     if (qr_buf_) { heap_caps_free(qr_buf_); qr_buf_ = nullptr; }
-    qr_panel_ = qr_canvas_ = qr_hint_label_ = spinner_ = nullptr;
+    qr_panel_ = qr_canvas_ = qr_hint_label_ = spinner_ = bat_label_ = bat_icon_ = nullptr;
+    last_bat_pct_ = -1; next_bat_read_ms_ = 0; bat_hide_until_ms_ = 0; last_bat_state_ = -1;
     last_loading_view_ = false;
     shown_qr_seq_ = -1;
     title_label_ = artist_label_ = time_label_ = status_label_ = vol_bar_ = nullptr;

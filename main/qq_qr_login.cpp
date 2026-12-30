@@ -575,6 +575,33 @@ bool load_pref_u8(const char *key, uint8_t *out_val)
     return ok;
 }
 
+bool save_str(const char *key, const std::string &val)
+{
+    if (!key || !*key || val.size() >= 3800 || !ensure_nvs_rw()) return false;
+    nvs_handle_t h = 0;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_str(h, key, val.c_str());
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+std::string load_str(const char *key)
+{
+    if (!key || !*key || !ensure_nvs_rw()) return "";
+    nvs_handle_t h = 0;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return "";
+    size_t len = 0;
+    std::string out;
+    if (nvs_get_str(h, key, nullptr, &len) == ESP_OK && len >= 2 && len < 3800) {
+        out.resize(len);
+        if (nvs_get_str(h, key, out.data(), &len) == ESP_OK) out.resize(std::strlen(out.c_str()));
+        else out.clear();
+    }
+    nvs_close(h);
+    return out;
+}
+
 std::string run_login(const std::atomic<bool> &stop_flag, VerifyFn verify)
 {
     set_stage(Stage::kFetchingQr);

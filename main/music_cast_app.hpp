@@ -43,6 +43,12 @@ private:
     lv_obj_t *qr_canvas_ = nullptr;
     lv_obj_t *qr_hint_label_ = nullptr;
     lv_obj_t *spinner_ = nullptr;
+    lv_obj_t *bat_label_ = nullptr;
+    lv_obj_t *bat_icon_ = nullptr;
+    int last_bat_state_ = -1;
+    int last_bat_pct_ = -1;
+    int64_t next_bat_read_ms_ = 0;
+    int64_t bat_hide_until_ms_ = 0;
     bool last_loading_view_ = false;
     uint16_t *qr_buf_ = nullptr;
     int shown_qr_seq_ = -1;

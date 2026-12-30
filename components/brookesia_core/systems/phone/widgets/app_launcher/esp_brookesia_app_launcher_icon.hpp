@@ -59,13 +59,17 @@ private:
     struct {
         uint8_t is_pressed_losted: 1;
         uint8_t is_click_disable: 1;
+        uint8_t is_dragged: 1;
     } _flags;
     int _image_default_zoom;
     int _image_press_zoom;
+    int32_t _press_start_x;
+    int32_t _press_start_y;
     gui::LvObjSharedPtr _main_obj;
     gui::LvObjSharedPtr _icon_main_obj;
     gui::LvObjSharedPtr _icon_image_obj;
     gui::LvObjSharedPtr _name_label;
+    gui::LvObjSharedPtr _hit_obj;
 };
 
 } // namespace esp_brookesia::systems::phone
